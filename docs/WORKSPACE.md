@@ -28,9 +28,10 @@ D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 | `docs/` | 文档：`HANDOFF.md` 交接简报、本文件、`screenshots/` 界面预览与示例图 |
 | `docs/screenshots/` | `ui-preview-*.png` 各阶段界面截图（含本机账号信息，不入库）、`example.png` 上游认证页示例 |
 | `archive/` | 历史归档：`logs/` 迁移前的运行日志、`backups/` 迁移前的配置备份（含账号信息，不入库） |
-| `build/`、`dist/` | PyInstaller 构建中间产物与成品（`Campus Network Launcher.exe`、分享版与源码包 zip）；重新构建会覆盖 |
+| `dist/` | PyInstaller 成品与分享包：`Campus Network Launcher.exe`、`… Console.exe`、`share/`（分享包展开目录）、分享版与源码包 zip |
 | `.venv/` | 项目虚拟环境（Python 3.12.10），整体复制而来，可直接使用 |
-| `.tmp/` | 会话临时目录，可随时清空 |
+| `.local/` | 本机环境物料（不入库）：卡巴斯基根证书 `kaspersky-root-ca.pem`、证书导出脚本 `export_kaspersky_ca.ps1`、hosts 备份 `hosts.bak` |
+| `.tmp/` | 会话临时目录，可随时清空；其中 `.tmp/python` 是工作区 Python 环境，清理时保留 |
 | `main.py` | 打包入口脚本 |
 | `Windows-Ruijie.spec` | PyInstaller 双目标配置（GUI + Console） |
 | `version.txt` | 打包用的 Windows 版本资源（2.0.1.0） |
@@ -66,6 +67,14 @@ cd D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 - `.gitignore` 相应更新：忽略 `docs/screenshots/ui-preview*.png` 与 `/archive/`。
 - 原 `dsh\Ruijie-ePorta-Tool` 目录仍在（含 `.git`），确认本工作区可用后可自行删除，避免两份代码分叉。
 
+## 整理记录（2026-12-05）
+
+- 删除可重建产物：`build/`（PyInstaller 中间产物，42 MB，重新打包时生成）、`.pytest_cache/`、`campus_network_launcher/`、`gui/`、`tests/` 下的 `__pycache__/`。
+- 清理 `.tmp/` 残留：`export_ca2.ps1`、`export_ca3.ps1`（重复的证书导出尝试）、`inspect_mcp.py`、`git-identity-check/`（一次性的 git 身份验证目录）、旧的会话目录 `cv_0mx8uh42t0000dandbs/`、空目录 `.trash/`。
+- 本机环境物料并入 `.local/`：`hosts.bak`（hosts 改写前的备份）、`export_kaspersky_ca.ps1`（重新导出根证书用）。
+- 工作区总体积由 187 MB 降到 144 MB，余下体积主要是 `dist/`（77 MB 成品与分享包）与 `.venv/`（64 MB）。
+- `dist/` 未改动：其中的 exe 与 zip 是发布物，删了需重新打包。
+
 ## 必须遵守的约定（摘要，细节见 HANDOFF 第 6 节）
 
 - 配置只在启动时读取，改完配置必须重启进程。
@@ -74,3 +83,8 @@ cd D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 - `config.yml`、`logs/`、`archive/`、`docs/screenshots/ui-preview*.png` 都在 `.gitignore` 里，不得提交，也不得外传。
 - AGPL-3.0：分发二进制必须附源码。
 - 发布分享包前必须跑隐私扫描。
+
+## 本机环境注意事项
+
+- **卡巴斯基会扫描 HTTPS 并替换证书**：`api.githubcopilot.com` 等站点返回的证书由 `Kaspersky Anti-Virus Personal Root Certificate` 签发。Windows 信任它，但 Node / Electron 只信内置 CA，会报 `SELF_SIGNED_CERT_IN_CHAIN`。已导出该根证书到 `.local\kaspersky-root-ca.pem`（不入库），并通过用户环境变量 `NODE_EXTRA_CA_CERTS` 指向它。**任何新装或重装的 Node 型工具（含 QyWork MCP）都需要这个环境变量，且只对新进程生效。**
+- **hosts 被 `#S302` 类加速工具改写**：`github.com`、`www.github.com`、`docs.github.com`、`api.github.com`、`gist.github.com` 等 56 个域名指向 `127.0.0.1`。加速工具未运行时，这些地址一律连接被拒（浏览器打不开、`web_fetch` 报回环地址拒绝）。遇到与 GitHub 相关的连接问题，先确认加速工具是否在跑，或临时注释对应 hosts 条目。
