@@ -16,7 +16,7 @@
 | 上游 | [Redlnn/Ruijie-ePorta-Tool](https://github.com/Redlnn/Ruijie-ePorta-Tool) v1.6（AGPL-3.0） |
 | 本地部署目录 | `D:\Ruijie_ePorta_Tool\现作者\Campus Network Launcher v2.0.1\`（托盘守护运行中） |
 | 用户配置 | 同目录 `config.yml`（**含账号信息，勿提交/外传**；密码已用 Windows DPAPI 加密为 `dpapi:` 前缀） |
-| GitHub | https://github.com/icecream0245/Campus-Network-Launcher（公开；Release v2.0.1 含 Windows 包 + 源码包） |
+| GitHub | https://github.com/Xiaowu-x/Campus-Network-Launcher（公开；Release v2.0.1 含 Windows 包 + 源码包；账号 2026-12-04 由 `icecream0245` 改名而来，仓库旧地址 301 跳转到新地址，个人主页旧地址已失效） |
 | 测试 | `200 passed`（`.venv\Scripts\python.exe -m pytest -q`） |
 
 ## 2. 代码地图（`campus_network_launcher/`）
