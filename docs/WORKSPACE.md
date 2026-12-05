@@ -13,9 +13,9 @@ D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 | 项 | 值 |
 | --- | --- |
 | 产品名 | Campus Network Launcher（窗口标题含 `- by:Xiaowu`） |
-| 版本 | v2.0.2（`pyproject.toml` / `version.txt` / `__init__.py` 一致） |
+| 版本 | v2.0.3（`pyproject.toml` / `version.txt` / `__init__.py` 一致） |
 | 分支 | `main`，与 `origin/main` 同步 |
-| 测试 | `.venv\Scripts\python.exe -m pytest -q` → `238 passed` |
+| 测试 | `.venv\Scripts\python.exe -m pytest -q` → `327 passed` |
 | 部署目录 | `D:\Campus Network Launcher 2`（只放最新版，见下文「发布与部署约定」） |
 | 交接文档 | [HANDOFF.md](HANDOFF.md)（原 `dsh\HANDOFF.md` 迁入本目录，仅在开头加了一条迁移注记，其余未改） |
 
@@ -24,7 +24,7 @@ D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 | 路径 | 用途 |
 | --- | --- |
 | `campus_network_launcher/` | 源码包：`portal.py` 认证协议核心、`network.py`、`daemon.py`、`config.py`、`cli.py`、`gui/` 等 |
-| `tests/` | pytest 测试（238 条） |
+| `tests/` | pytest 测试（327 条） |
 | `tools/` | 开发调试脚本：`portal_probe.py`、`e2e_check.py`、`e2e_auto_setup.py`、`verify_auto.py`、`shot_gui.py`（界面截图）、`netfix_drill.py`（IP/DNS 修复实机演练） |
 | `docs/` | 文档：`HANDOFF.md` 交接简报、本文件、`screenshots/` 界面预览与示例图 |
 | `docs/screenshots/` | `ui-preview-*.png` 各阶段界面截图（含本机账号信息，不入库）、`example.png` 上游认证页示例 |
@@ -35,7 +35,7 @@ D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 | `.tmp/` | 会话临时目录，可随时清空；其中 `.tmp/python` 是工作区 Python 环境，清理时保留 |
 | `main.py` | 打包入口脚本 |
 | `Windows-Ruijie.spec` | PyInstaller 双目标配置（GUI + Console） |
-| `version.txt` | 打包用的 Windows 版本资源（2.0.2.0） |
+| `version.txt` | 打包用的 Windows 版本资源（2.0.3.0） |
 | `build.bat` / `build.ps1` | 打包脚本 |
 | `README.md` / `CHANGELOG.md` / `LICENSE` | 说明、变更记录、AGPL-3.0 许可证 |
 | `requirements.txt` / `requirements-dev.txt` / `pyproject.toml` | 依赖与项目元数据（含 pytest 配置：`testpaths=tests`、`pythonpath=.`） |
@@ -84,6 +84,14 @@ cd D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 - 本机环境物料并入 `.local/`：`hosts.bak`（hosts 改写前的备份）、`export_kaspersky_ca.ps1`（重新导出根证书用）。
 - 工作区总体积由 187 MB 降到 144 MB，余下体积主要是 `dist/`（77 MB 成品与分享包）与 `.venv/`（64 MB）。
 - `dist/` 未改动：其中的 exe 与 zip 是发布物，删了需重新打包。
+
+## 发布记录
+
+- **v2.0.3**（2026-12-05）：初次运行认证地址发现重写、认证服务器「刷新」按钮、右上角「自动登录网络」下拉框（只在指定 Wi-Fi 登录，可主动连接）；打包后部署到 `D:\Campus Network Launcher 2`，旧版 zip 已清掉，用户自己的 `config.yml` 保留未覆盖。
+- **v2.0.3 Wi-Fi 连接优化**（2026-12-05）：显式接口、8 秒单次等待、60→120→300 秒退避、连续 3 次失败临时降级 30 分钟（降级期不改 IP/DNS，重选网络即恢复）；修正英文 disconnected 误判、已连接但无 SSID 视为未知；测试 327 项。
+- **v2.0.3 增补**（2026-12-05）：「DNS自动修复」旁加「公共DNS / 运营商DNS」单选（实时同步实际 DNS、点击可强制切换、5 分钟进程级保护期、运营商 DNS 只改 DNS 不动 IP）；DNS 修复触发扩大到连不上认证服务器 / 刷新不到认证地址 / 取参失败，回写公共 DNS 延后到认证成功后；测试 316 项。
+- **v2.0.3 重打包**（2026-12-05，版本号不变）：「DNS自动修复」默认改为关闭；所有配置备份统一写到 `<配置目录>/backups/`（`config.BACKUP_DIR_NAME`），部署目录里两个散落的旧 `.bak` 已移入 `backups/`；测试 292 项。
+- **v2.0.2**（2026-12-05）：登录失败自动修复 IP/DNS；修复首次配置后重启导致的 `_MEI` 问题。已发布到 GitHub Releases（附件名为 ASCII 点分格式）。
 
 ## 发布与部署约定
 
