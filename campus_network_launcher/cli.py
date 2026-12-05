@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import signal
 import sys
 from typing import List, Optional
@@ -142,6 +143,11 @@ def _try_gui(
 ) -> Optional[int]:
     """尝试启动图形界面；环境不支持时返回 None 以便回退到命令行模式。"""
 
+    # 自动化脚本 / e2e 自检用：强制走命令行分支，不要把界面窗口开起来（否则不会自己退出）
+    if os.environ.get('CNL_NO_GUI'):
+        logger.info('已设置环境变量 CNL_NO_GUI，跳过图形界面')
+        return None
+
     try:
         from .gui.app import gui_available, run_gui
     except Exception as exc:  # pragma: no cover - 缺依赖或非图形平台
@@ -202,7 +208,7 @@ def _run_auto_setup(cfg: dict, logger: logging.Logger, args: argparse.Namespace)
             winutil.message_box(message, '自动配置', winutil.MB_OK | winutil.MB_ICONERROR)
         return 1
 
-    new_cfg = config.build_config_from_discovery(discovered, auto_cfg=auto)
+    new_cfg = config.build_config_from_discovery(discovered, auto_cfg=auto, base_cfg=cfg)
     try:
         path, backup = config.save_config(
             cfg.get('_config_path') or config.default_config_path(),

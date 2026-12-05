@@ -89,6 +89,9 @@ def acquire_single_instance(name: str = 'campus_network_launcher_tool') -> bool:
 def run_powershell(script: str, timeout: float = 20.0, hidden: bool = True) -> Optional[str]:
     """执行一段 PowerShell 脚本（用 EncodedCommand 传入，避免引号转义问题）。
 
+    输出统一按 UTF-8 读：脚本首行先设 ``[Console]::OutputEncoding``，
+    否则 PowerShell 5.1 在中文系统上按 GBK 输出，中支网卡名会变成乱码。
+
     Returns:
         Optional[str]: 成功时返回 stdout 文本，失败返回 None。
     """
@@ -99,6 +102,7 @@ def run_powershell(script: str, timeout: float = 20.0, hidden: bool = True) -> O
     if not IS_WINDOWS:
         return None
 
+    script = '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;' + script
     encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
     startupinfo = None
     if hidden and hasattr(subprocess, 'STARTUPINFO'):
@@ -118,10 +122,21 @@ def run_powershell(script: str, timeout: float = 20.0, hidden: bool = True) -> O
         return None
 
     if completed.returncode != 0:
-        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
+        stderr = _decode_output(completed.stderr).strip()
         log.debug('PowerShell 返回码 %s：%s', completed.returncode, stderr)
         return None
-    return completed.stdout.decode('utf-8', errors='replace')
+    return _decode_output(completed.stdout)
+
+
+def _decode_output(data: bytes) -> str:
+    """解码 PowerShell 输出：优先 UTF-8，失败时回退到系统 ANSI（中文系统是 GBK）。"""
+
+    for encoding in ('utf-8', 'mbcs'):
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode('utf-8', errors='replace')
 
 
 # 这些后缀在没有系统关联时用记事本兜底打开

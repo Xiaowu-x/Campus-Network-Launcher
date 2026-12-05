@@ -30,6 +30,7 @@ from ..daemon import (
     EVENT_LOGIN_OK,
     EVENT_LOGOUT_FAIL,
     EVENT_LOGOUT_OK,
+    EVENT_NET_REPAIR,
     EVENT_SERVICE_REJECTED,
     EVENT_SERVICE_SUSPECTED,
     EVENT_STATE,
@@ -76,6 +77,7 @@ class AppController:
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
         self._watch_thread: Optional[threading.Thread] = None
+        self._closing = False
         self._worker: Optional[threading.Thread] = None
 
         self.watch_started_at: Optional[float] = None
@@ -103,6 +105,9 @@ class AppController:
 
     @property
     def user_id(self) -> str:
+        auto = self.cfg.get('auto') or {}
+        if auto.get('enabled'):
+            return str(auto.get('user_id') or (self.cfg.get('login_data') or {}).get('userId') or '')
         return str((self.cfg.get('login_data') or {}).get('userId') or '')
 
     @property
@@ -182,6 +187,13 @@ class AppController:
                 self.last_message = '疑似服务商不正确：%s' % (payload.get('message') or '')
             elif event == EVENT_SERVICE_SUSPECTED:
                 self.last_message = '认证成功但网络仍不通，可能是服务商不正确'
+            elif event == EVENT_NET_REPAIR:
+                stage = str(payload.get('stage') or '')
+                label = '把 IP/DNS 改为自动获取' if stage == 'automatic' else '写回公共 DNS'
+                if payload.get('ok'):
+                    self.last_message = '已%s：%s' % (label, payload.get('message') or '完成')
+                else:
+                    self.last_message = '%s失败：%s' % (label, payload.get('message') or '未知原因')
 
         # payload 里可能自带 message 字段，需要与 _post 的形参区分开
         data = dict(payload)
@@ -212,13 +224,33 @@ class AppController:
     # ------------------------------------------------------------------ #
     # 后台任务
     # ------------------------------------------------------------------ #
-    def _run_worker(self, target: Callable[[], None], name: str) -> bool:
+    def _run_worker(self, target: Callable[[], None], name: str, *, pause_watch: bool = False, resume_watch: bool = True) -> bool:
         """启动一次性后台任务；已有任务在跑时返回 False。"""
 
         if self.busy:
             self.log.debug('已有任务在执行，忽略本次 %s 请求', name)
             return False
-        self._worker = threading.Thread(target=target, name=name, daemon=True)
+        def work() -> None:
+            was_watching = pause_watch and self.watching
+            watch_thread = self._watch_thread
+            if was_watching and watch_thread is not None:
+                self.stop_watch()
+                watch_thread.join()
+                if self._closing:
+                    return
+                self.daemon = Daemon(self.cfg, notifier=self.notifier, logger=self.log, listener=self._on_daemon_event)
+            if self._closing:
+                return
+            try:
+                target()
+            except Exception:
+                self.log.exception('后台任务异常：%s', name)
+                self._post('error', '后台任务执行失败，请查看日志')
+            finally:
+                if was_watching and resume_watch and not self._closing:
+                    self.start_watch()
+
+        self._worker = threading.Thread(target=work, name=name, daemon=True)
         self._worker.start()
         return True
 
@@ -228,7 +260,7 @@ class AppController:
             code = self.daemon.login_once()
             self._post('done', '登录完成' if code == EXIT_OK else '登录失败')
 
-        return self._run_worker(task, 'eporta-login')
+        return self._run_worker(task, 'eporta-login', pause_watch=True)
 
     def logout_now(self) -> bool:
         def task() -> None:
@@ -236,7 +268,7 @@ class AppController:
             code = self.daemon.logout_once()
             self._post('done', '断网完成' if code == EXIT_OK else '断网失败')
 
-        return self._run_worker(task, 'eporta-logout')
+        return self._run_worker(task, 'eporta-logout', pause_watch=True, resume_watch=False)
 
     def refresh_status(self) -> bool:
         def task() -> None:
@@ -250,7 +282,9 @@ class AppController:
         return self._run_worker(task, 'eporta-status')
 
     def start_watch(self) -> bool:
-        if self.watching:
+        if self.watching or self.needs_profile or self._closing:
+            return False
+        if self.busy and threading.current_thread() is not self._worker:
             return False
         self._stop_event.clear()
         self.daemon = Daemon(
@@ -298,7 +332,7 @@ class AppController:
     def needs_profile(self) -> bool:
         """配置里是否还没有账号信息（需要弹首次设置向导）。"""
 
-        return bool(self.cfg.get('_needs_profile'))
+        return bool(self.cfg.get('_needs_profile')) or config_module.is_profile_incomplete(self.cfg)
 
     def current_service(self) -> str:
         return str((self.cfg.get('auto') or {}).get('service') or '').strip()
@@ -402,9 +436,8 @@ class AppController:
 
         from .. import config as config_module
 
-        was_watching = self.watching
-        if was_watching:
-            self.stop_watch()
+        if self.watching:
+            return '重新加载配置失败：请先停止守护'
         try:
             new_cfg = config_module.load_config(self.config_path, allow_incomplete=True)
         except config_module.ConfigError as exc:
@@ -413,8 +446,6 @@ class AppController:
 
         self.cfg = new_cfg
         self.daemon = Daemon(new_cfg, notifier=self.notifier, logger=self.log, listener=self._on_daemon_event)
-        if was_watching:
-            self.start_watch()
         self.log.info('配置已重新加载（需要首次设置：%s）', new_cfg.get('_needs_profile'))
         return '配置已重新加载'
 
@@ -457,7 +488,7 @@ class AppController:
                 discovered = discovery.setup_config(
                     user_id, password, service, portal_url=_portal_url_from_config(self.cfg)
                 )
-                new_cfg = config_module.build_config_from_discovery(discovered, auto_cfg=auto)
+                new_cfg = config_module.build_config_from_discovery(discovered, auto_cfg=auto, base_cfg=self.cfg)
                 path, backup = config_module.save_config(
                     self.config_path,
                     new_cfg,
@@ -468,6 +499,10 @@ class AppController:
                 self._post('error', '自动获取参数失败：%s' % exc)
                 return
 
+            reload_message = self.reload_config()
+            if '失败' in reload_message:
+                self._post('error', reload_message)
+                return
             details = discovered.get('details') or {}
             message = '已自动获取参数并写入配置（服务器 %s，运营商 %s，备份 %s）' % (
                 (discovered.get('url') or {}).get('server', '-'),
@@ -477,7 +512,7 @@ class AppController:
             self.log.info('%s', message)
             self._post('auto_setup_ok', message, path=path, backup=backup)
 
-        return self._run_worker(task, 'eporta-auto-setup')
+        return self._run_worker(task, 'eporta-auto-setup', pause_watch=True)
 
     # ------------------------------------------------------------------ #
     # 系统设置：屏蔽开机认证弹窗
@@ -502,10 +537,40 @@ class AppController:
         return ok, message
 
     # ------------------------------------------------------------------ #
-    # 一键执行（保存配置后重启进入，自动完成抓参与登录）
+    # 系统设置：登录失败时自动修复 IP / DNS
+    # ------------------------------------------------------------------ #
+    def net_repair_enabled(self) -> bool:
+        """是否启用「登录失败自动把 IP/DNS 改为自动获取」。"""
+
+        return bool((self.cfg.get('ipfix') or {}).get('enabled'))
+
+    def set_net_repair(self, enabled: bool) -> str:
+        """开关自动修复并写入配置文件（不重启，立即生效）。"""
+
+        try:
+            _path, backup = config_module.update_option_field(
+                self.config_path, 'ipfix', 'enabled', bool(enabled)
+            )
+        except config_module.ConfigError as exc:
+            self.log.error('保存自动修复设置失败：%s', exc)
+            return '保存失败：%s' % exc
+
+        self.cfg.setdefault('ipfix', {})['enabled'] = bool(enabled)
+        self.daemon.set_net_repair_enabled(enabled)
+        suffix = '，原配置已备份' if backup else ''
+        if enabled:
+            servers = '/'.join((self.cfg.get('ipfix') or {}).get('backup_dns') or [])
+            return '已开启自动修复：登录失败时把 IP/DNS 改为自动获取，认证成功后写回 DNS %s%s' % (
+                servers or '-',
+                suffix,
+            )
+        return '已关闭登录失败自动修复 IP/DNS%s' % suffix
+
+    # ------------------------------------------------------------------ #
+    # 一键执行（保存配置后在当前进程内初始化）
     # ------------------------------------------------------------------ #
     def bootstrap_first_run(self) -> bool:
-        """一键执行：判断在线状态 → 抓参 → 登录（必要时先断网）。"""
+        """一键执行：获取并应用认证配置；已在线时不主动断网。"""
 
         def task() -> None:
             from .. import config as config_module
@@ -534,25 +599,18 @@ class AppController:
             )
 
             discovered = None
+            if online and not _portal_url_from_config(self.cfg):
+                self._post('bootstrap_ok', '当前已联网，账号已保存；下次需要认证时自动获取参数。')
+                return
             if online:
                 self._post('bootstrap_progress', '一键执行：已联网，尝试在线获取认证参数…')
                 try:
                     discovered = discovery.setup_config(
                         user_id, password, service, portal_url=_portal_url_from_config(self.cfg)
                     )
-                except Exception as exc:
-                    self.log.info('在线取参失败（%s），改为断网后重新获取', exc)
-                    self._post('bootstrap_progress', '一键执行：先断开网络，再获取认证参数…')
-                    try:
-                        self.daemon.logout_once()
-                    except Exception as logout_exc:  # pragma: no cover
-                        self.log.warning('断网失败：%s', logout_exc)
-                    time.sleep(2.0)
-                    try:
-                        discovered = discovery.setup_config(user_id, password, service)
-                    except Exception as retry_exc:
-                        self._post('bootstrap_fail', '一键执行失败：%s' % retry_exc)
-                        return
+                except Exception:
+                    self._post('bootstrap_ok', '当前已联网，暂未取得认证参数；保留连接，等待下次认证。')
+                    return
             else:
                 self._post('bootstrap_progress', '一键执行：未联网，直接获取认证参数…')
                 try:
@@ -563,7 +621,7 @@ class AppController:
 
             self._post('bootstrap_progress', '一键执行：写入认证参数…')
             try:
-                new_cfg = config_module.build_config_from_discovery(discovered, auto_cfg=auto)
+                new_cfg = config_module.build_config_from_discovery(discovered, auto_cfg=auto, base_cfg=self.cfg)
                 _path, backup = config_module.save_config(
                     self.config_path,
                     new_cfg,
@@ -573,7 +631,13 @@ class AppController:
                 self._post('bootstrap_fail', '一键执行失败：写入配置出错：%s' % exc)
                 return
 
-            self.reload_config()
+            message = self.reload_config()
+            if '失败' in message:
+                self._post('bootstrap_fail', message)
+                return
+            if online:
+                self._post('bootstrap_ok', '一键执行完成：认证参数已保存，保留现有联网状态。')
+                return
             self._post('bootstrap_progress', '一键执行：正在登录认证…')
             try:
                 code = self.daemon.login_once()
@@ -592,7 +656,7 @@ class AppController:
             else:
                 self._post('bootstrap_fail', '一键执行：参数已写入，但登录未成功，可稍后点「立即登录」重试')
 
-        return self._run_worker(task, 'eporta-bootstrap')
+        return self._run_worker(task, 'eporta-bootstrap', pause_watch=True)
 
     # ------------------------------------------------------------------ #
     # 开机自启
@@ -627,6 +691,7 @@ class AppController:
     def shutdown(self, timeout: float = 5.0) -> None:
         """停止守护线程并等待退出。"""
 
+        self._closing = True
         self.stop_watch()
         thread = self._watch_thread
         if thread is not None and thread.is_alive():

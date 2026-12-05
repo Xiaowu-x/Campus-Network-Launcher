@@ -40,6 +40,9 @@ __pycache__/
 # 提交信息临时文件
 /.commit-msg.txt
 
+# QyWork 代理记忆与本地会话文件（不进仓库）
+/.agents/
+
 # 配置备份（含账号信息，绝不提交）
 /backups/
 

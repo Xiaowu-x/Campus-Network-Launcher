@@ -72,6 +72,10 @@ notify:
   toast: false
   dialog: false
   quiet: true
+
+# 测试期间不修改真实系统设置
+ipfix:
+  enabled: false
 '''
 
 FAILURES = []
@@ -96,6 +100,8 @@ def cli_command(args, config_path: str):
 def run_cli(args, config_path: str, timeout: float = 60.0):
     env = os.environ.copy()
     env['PYTHONIOENCODING'] = 'utf-8'
+    # 本机有桌面会话时，--watch 会打开界面且不会自己退出；自检要的是命令行守护循环
+    env['CNL_NO_GUI'] = '1'
     completed = subprocess.run(
         cli_command(args, config_path),
         cwd=ROOT,

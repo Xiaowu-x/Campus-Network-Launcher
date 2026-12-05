@@ -16,6 +16,7 @@ if ROOT not in sys.path:
 
 from campus_network_launcher import config  # noqa: E402
 from campus_network_launcher.eportal import AuthResult  # noqa: E402
+from campus_network_launcher.netcfg import RepairResult  # noqa: E402
 from campus_network_launcher.network import ProbeResult  # noqa: E402
 
 # 与用户正在使用的 v3 配置结构一致（值已脱敏）
@@ -48,6 +49,10 @@ logout_data:
 
 headers:
   Referer: {server}/eportal/index.jsp
+
+# 单元/端到端测试不触碰真实系统设置：默认关掉登录失败时的 IP/DNS 自动修复
+ipfix:
+  enabled: {ipfix_enabled}
 {extra}
 '''
 
@@ -59,6 +64,7 @@ def write_config_file(
     user_id: str = '2023000001',
     check_school_network: str = 'true',
     disconnect_network: str = 'true',
+    ipfix_enabled: bool = False,
     extra: str = '',
     filename: str = 'config.yml',
 ) -> str:
@@ -69,6 +75,7 @@ def write_config_file(
         user_id=user_id,
         check_school_network=check_school_network,
         disconnect_network=disconnect_network,
+        ipfix_enabled='true' if ipfix_enabled else 'false',
         extra=extra,
     )
     path = os.path.join(directory, filename)
@@ -111,6 +118,35 @@ class FakeClock:
 
     def now(self) -> float:
         return self.time
+
+
+class FakeRepair:
+    """记录调用的假「IP/DNS 修复器」，不会真的执行 netsh。"""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        automatic_result: Optional[RepairResult] = None,
+        dns_result: Optional[RepairResult] = None,
+        backup_dns: Optional[List[str]] = None,
+        wait_after_reset: int = 6,
+    ) -> None:
+        self.enabled = enabled
+        self.backup_dns = list(backup_dns if backup_dns is not None else ['223.5.5.5', '1.1.1.1'])
+        self.wait_after_reset = wait_after_reset
+        self.automatic_result = automatic_result or RepairResult(True, '已把以太网的 IP 与 DNS 改为自动获取', changed=True)
+        self.dns_result = dns_result or RepairResult(True, '已把以太网的 DNS 改为 223.5.5.5/1.1.1.1', changed=True)
+        self.automatic_calls = 0
+        self.dns_calls = 0
+
+    def to_automatic(self) -> RepairResult:
+        self.automatic_calls += 1
+        return self.automatic_result
+
+    def apply_backup_dns(self) -> RepairResult:
+        self.dns_calls += 1
+        return self.dns_result
 
 
 class FakeClient:

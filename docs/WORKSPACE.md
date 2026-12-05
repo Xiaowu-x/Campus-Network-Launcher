@@ -13,9 +13,10 @@ D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 | 项 | 值 |
 | --- | --- |
 | 产品名 | Campus Network Launcher（窗口标题含 `- by:Xiaowu`） |
-| 版本 | v2.0.1（`pyproject.toml` / `version.txt` 一致） |
+| 版本 | v2.0.2（`pyproject.toml` / `version.txt` / `__init__.py` 一致） |
 | 分支 | `main`，与 `origin/main` 同步 |
-| 测试 | `.venv\Scripts\python.exe -m pytest -q` → `200 passed` |
+| 测试 | `.venv\Scripts\python.exe -m pytest -q` → `238 passed` |
+| 部署目录 | `D:\Campus Network Launcher 2`（只放最新版，见下文「发布与部署约定」） |
 | 交接文档 | [HANDOFF.md](HANDOFF.md)（原 `dsh\HANDOFF.md` 迁入本目录，仅在开头加了一条迁移注记，其余未改） |
 
 ## 目录结构
@@ -23,18 +24,18 @@ D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 | 路径 | 用途 |
 | --- | --- |
 | `campus_network_launcher/` | 源码包：`portal.py` 认证协议核心、`network.py`、`daemon.py`、`config.py`、`cli.py`、`gui/` 等 |
-| `tests/` | pytest 测试（200 条） |
-| `tools/` | 开发调试脚本：`portal_probe.py`、`e2e_check.py`、`e2e_auto_setup.py`、`verify_auto.py` |
+| `tests/` | pytest 测试（238 条） |
+| `tools/` | 开发调试脚本：`portal_probe.py`、`e2e_check.py`、`e2e_auto_setup.py`、`verify_auto.py`、`shot_gui.py`（界面截图）、`netfix_drill.py`（IP/DNS 修复实机演练） |
 | `docs/` | 文档：`HANDOFF.md` 交接简报、本文件、`screenshots/` 界面预览与示例图 |
 | `docs/screenshots/` | `ui-preview-*.png` 各阶段界面截图（含本机账号信息，不入库）、`example.png` 上游认证页示例 |
 | `archive/` | 历史归档：`logs/` 迁移前的运行日志、`backups/` 迁移前的配置备份（含账号信息，不入库） |
-| `dist/` | PyInstaller 成品与分享包：`Campus Network Launcher.exe`、`… Console.exe`、`share/`（分享包展开目录）、分享版与源码包 zip |
+| `dist/` | PyInstaller 成品与分享包：`Campus Network Launcher.exe`、`… Console.exe`、`share/`（分享包展开目录）、当版分享版与源码包 zip |
 | `.venv/` | 项目虚拟环境（Python 3.12.10），整体复制而来，可直接使用 |
 | `.local/` | 本机环境物料（不入库）：卡巴斯基根证书 `kaspersky-root-ca.pem`、证书导出脚本 `export_kaspersky_ca.ps1`、hosts 备份 `hosts.bak` |
 | `.tmp/` | 会话临时目录，可随时清空；其中 `.tmp/python` 是工作区 Python 环境，清理时保留 |
 | `main.py` | 打包入口脚本 |
 | `Windows-Ruijie.spec` | PyInstaller 双目标配置（GUI + Console） |
-| `version.txt` | 打包用的 Windows 版本资源（2.0.1.0） |
+| `version.txt` | 打包用的 Windows 版本资源（2.0.2.0） |
 | `build.bat` / `build.ps1` | 打包脚本 |
 | `README.md` / `CHANGELOG.md` / `LICENSE` | 说明、变更记录、AGPL-3.0 许可证 |
 | `requirements.txt` / `requirements-dev.txt` / `pyproject.toml` | 依赖与项目元数据（含 pytest 配置：`testpaths=tests`、`pythonpath=.`） |
@@ -55,6 +56,15 @@ cd D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 
 # 源码运行界面（调试用，不干扰已部署的守护进程）
 .venv\Scripts\python.exe -m campus_network_launcher --gui --no-watch --allow-multiple
+
+# 界面截图（自动启一份演示配置的界面、截完关掉，存到 docs/screenshots/）
+.venv\Scripts\python.exe tools\shot_gui.py --out docs\screenshots\ui-preview.png
+
+# 用打包好的 exe 截图（验证产物界面）
+.venv\Scripts\python.exe tools\shot_gui.py --exe "dist\Campus Network Launcher.exe" --out docs\screenshots\ui-preview-202.png
+
+# IP/DNS 修复实机演练（会弹一次 UAC；默认只在未连接的「以太网」上动，不影响上网）
+.venv\Scripts\python.exe tools\netfix_drill.py --adapter "以太网"
 ```
 
 ## 迁移记录（2026-12-04）
@@ -74,6 +84,20 @@ cd D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 - 本机环境物料并入 `.local/`：`hosts.bak`（hosts 改写前的备份）、`export_kaspersky_ca.ps1`（重新导出根证书用）。
 - 工作区总体积由 187 MB 降到 144 MB，余下体积主要是 `dist/`（77 MB 成品与分享包）与 `.venv/`（64 MB）。
 - `dist/` 未改动：其中的 exe 与 zip 是发布物，删了需重新打包。
+
+## 发布与部署约定
+
+- **部署目录：`D:\Campus Network Launcher 2`**，当作正式安装路径用（无中文、无版本号的干净路径）。
+- 该目录**只放最新版**：换成新版本时先清掉旧版文件，不允许新旧混放。
+- 目录结构同安装目录，共 6 项：
+  - `Campus Network Launcher.exe`（GUI 版，双击即用）
+  - `config.yml`（**模板**，不含任何真实账号；首次运行填学号密码）
+  - `LICENSE`
+  - `使用说明.txt`
+  - `Campus Network Launcher v<版本> 分享版.zip`（上面 4 个文件的压缩包，给别人用）
+  - `Campus Network Launcher v<版本> 源码.zip`（AGPL-3.0 要求随分发，不含 `.venv`/`dist`/`logs`/`config.yml`）
+- 真实 `config.yml`（含学号与密码密文）只留在本机运行目录与 `dist/`，**不进部署包、不进代码库**。
+- 换版流程：改 `version.txt` / `__init__.py` / `pyproject.toml` → `.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean Windows-Ruijie.spec` → 更新 `dist/share/` → 重打两个 zip → 复制到部署目录（覆盖旧文件）→ 核对 exe 的 `FileVersion` 与 `--version` 输出。
 
 ## 必须遵守的约定（摘要，细节见 HANDOFF 第 6 节）
 

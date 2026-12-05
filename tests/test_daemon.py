@@ -9,7 +9,15 @@ from typing import Any, Dict, List, Optional
 
 from campus_network_launcher.daemon import EXIT_AUTH_FAILED, EXIT_OK, Daemon
 from campus_network_launcher.eportal import AuthResult
-from tests.conftest import FakeClient, FakeClock, RecordingNotifier, offline_probe, online_probe
+from campus_network_launcher.netcfg import RepairResult
+from tests.conftest import (
+    FakeClient,
+    FakeClock,
+    FakeRepair,
+    RecordingNotifier,
+    offline_probe,
+    online_probe,
+)
 
 
 def build_daemon(
@@ -310,6 +318,138 @@ def test_run_once_not_in_campus_network_exits(config_factory):
     assert client.login_calls == 0
     assert clock.sleeps == [10.0]
     assert notifier.titles('warn') == ['非校园网环境']
+
+
+# --------------------------------------------------------------------------- #
+# 登录失败时自动修复本机 IP / DNS
+# --------------------------------------------------------------------------- #
+def test_login_failure_resets_network_then_retries(config_factory):
+    cfg = config_factory(ipfix_enabled=True)
+    clock = FakeClock()
+    client = FakeClient([AuthResult(False, 'fail', '认证失败', error='认证失败'), AuthResult(True, 'success', '')])
+    repair = FakeRepair()
+    daemon, clock = build_daemon(
+        cfg, client=client, clock=clock, probes=[offline_probe()], extra={'repair': repair}
+    )
+
+    assert daemon.login_once() == EXIT_OK
+    assert client.login_calls == 2
+    assert repair.automatic_calls == 1
+    assert repair.dns_calls == 1
+    assert repair.wait_after_reset in clock.sleeps
+
+
+def test_login_failure_without_repair_does_not_touch_system(config_factory):
+    cfg = config_factory()
+    client = FakeClient([AuthResult(False, 'fail', '认证失败', error='认证失败')])
+    repair = FakeRepair(enabled=False)
+    daemon, _ = build_daemon(cfg, client=client, probes=[offline_probe()], extra={'repair': repair})
+
+    assert daemon.login_once() == EXIT_AUTH_FAILED
+    assert client.login_calls == 1
+    assert repair.automatic_calls == 0
+    assert repair.dns_calls == 0
+
+
+def test_repair_runs_once_per_failure_streak(config_factory):
+    cfg = config_factory()
+    client = FakeClient([])  # 始终返回失败
+    repair = FakeRepair()
+    daemon, _ = build_daemon(cfg, client=client, probes=[offline_probe()], extra={'repair': repair})
+
+    daemon.login_once()
+    daemon.login_once()
+
+    # 第一次失败：改自动 + 重试（共 2 次登录）；第二次失败：已改过，不再动系统设置
+    assert client.login_calls == 3
+    assert repair.automatic_calls == 1
+
+
+def test_repair_available_again_after_success(config_factory):
+    cfg = config_factory()
+    client = FakeClient(
+        [
+            AuthResult(False, 'fail', '认证失败', error='认证失败'),
+            AuthResult(True, 'success', ''),
+            AuthResult(False, 'fail', '认证失败', error='认证失败'),
+            AuthResult(True, 'success', ''),
+        ]
+    )
+    repair = FakeRepair()
+    daemon, _ = build_daemon(cfg, client=client, probes=[offline_probe()], extra={'repair': repair})
+
+    daemon.login_once()
+    daemon.login_once()
+
+    assert repair.automatic_calls == 2
+
+
+def test_login_success_applies_backup_dns(config_factory):
+    cfg = config_factory()
+    client = FakeClient([AuthResult(True, 'success', '')])
+    repair = FakeRepair()
+    daemon, _ = build_daemon(cfg, client=client, probes=[offline_probe()], extra={'repair': repair})
+
+    assert daemon.login_once() == EXIT_OK
+    assert repair.dns_calls == 1
+    assert repair.automatic_calls == 0
+
+
+def test_repair_failure_emits_event_and_skips_retry(config_factory):
+    cfg = config_factory()
+    events = []
+    notifier = RecordingNotifier()
+    client = FakeClient([AuthResult(False, 'fail', '认证失败', error='认证失败')])
+    repair = FakeRepair(automatic_result=RepairResult(False, '未能获取管理员权限（UAC 被取消）'))
+    daemon, _ = build_daemon(
+        cfg,
+        client=client,
+        notifier=notifier,
+        probes=[offline_probe()],
+        listener=lambda event, payload: events.append((event, payload)),
+        extra={'repair': repair},
+    )
+
+    assert daemon.login_once() == EXIT_AUTH_FAILED
+    assert client.login_calls == 1  # 改自动失败就不重试，避免白白多试一次账号
+    net_repair = [payload for name, payload in events if name == 'net_repair']
+    assert net_repair and net_repair[0]['ok'] is False
+    assert net_repair[0]['stage'] == 'automatic'
+    assert '未能自动修复网络' in notifier.titles('warn')
+
+
+def test_reconnect_uses_repair_before_backoff(config_factory):
+    cfg = config_factory(extra='daemon:\n  retry_interval: 5\n')
+    clock = FakeClock()
+    client = FakeClient([AuthResult(False, 'fail', '认证失败', error='认证失败'), AuthResult(True, 'success', '')])
+    repair = FakeRepair()
+    daemon, clock = build_daemon(
+        cfg,
+        client=client,
+        clock=clock,
+        probes=[offline_probe(), online_probe()],
+        extra={'repair': repair},
+    )
+
+    daemon.run(max_iterations=2)
+
+    assert repair.automatic_calls == 1
+    assert repair.dns_calls == 1
+    assert daemon.failures == 0
+
+
+def test_set_net_repair_enabled_toggles_flag(config_factory):
+    repair = FakeRepair(enabled=False)
+    daemon, _ = build_daemon(config_factory(), probes=[online_probe()], extra={'repair': repair})
+    daemon._net_reset_done = True  # noqa: SLF001 - 测试内部状态
+
+    daemon.set_net_repair_enabled(True)
+    assert repair.enabled is True
+    assert daemon._net_reset_done is True  # noqa: SLF001
+
+    daemon.set_net_repair_enabled(False)
+    assert repair.enabled is False
+    assert daemon._net_reset_done is False  # noqa: SLF001
 
 
 # --------------------------------------------------------------------------- #

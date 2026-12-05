@@ -2,6 +2,55 @@
 
 本文件记录本地迭代分支（基于上游 `Redlnn/Ruijie-ePorta-Tool` v1.6）的改动。
 
+## [2.0.2] - 基础功能修复重打包（版本号不变）
+
+- 首次设置保存后在当前进程重新加载配置，不再派生新的单文件打包进程，避免新进程依赖旧 `_MEI` 临时目录。
+- 账号未填写时不启动认证守护；已有连接但尚未获取真实认证地址时保留连接，避免向模板地址发送断网请求。认证参数写入后立即刷新当前配置及界面，并保留已有设置。
+- 手动认证、断网、自动配置与守护按顺序执行，手动断网不被守护立即抵消。
+- 验证：241 项 pytest 通过，源码及打包 Console 版端到端自检通过；打包 GUI 版在本地模拟认证环境中首次配置成功并启动守护。真实校园网认证仍需复测。
+
+## [2.0.2] - 本地迭代版
+
+> 本版已打包发布，部署目录：`D:\Campus Network Launcher 2`（只放最新版，结构同安装目录）。
+
+### 新增：登录失败自动修复本机 IP / DNS
+
+- 校园网 DNS 会屏蔽 GitHub 等站点，把本机 DNS 改成公共 DNS 后，认证页又打不开，
+  导致自动登录一直失败。现在登录失败时程序会自动：
+  1. 把承载默认路由网卡的 **IP 与 DNS 改为自动获取**（DHCP，网关重新下发校内 DNS）；
+  2. 等待 `ipfix.wait_after_reset` 秒后再登录一次；
+  3. 认证成功后把 DNS 写回 `ipfix.backup_dns`（默认 223.5.5.5 主、1.1.1.1 备）。
+- 主界面「屏蔽开机弹窗」右边新增勾选框「DNS自动修复」（与「屏蔽开机弹窗」同排同形式，默认勾上），
+  开关直接写入 `config.yml` 的 `ipfix.enabled`，无需重启。
+- 新增模块 `campus_network_launcher/netcfg.py`：网卡识别、netsh 命令下发、UAC 提权、
+  结果读回校验（`Get-NetIPInterface` / `Get-DnsClientServerAddress`）。
+- 同一条失败链只改一次系统设置（避免反复弹 UAC），登录成功后重置；
+  事件 `net_repair` 同步到界面日志与通知。
+- 配置新增 `ipfix` 段（`enabled` / `interface` / `backup_dns` / `wait_after_reset`），
+  默认开启；旧的 `config.yml` 无需修改即可生效。
+
+### 修复：实机测试发现的两个问题
+
+- **`netsh ... set address source=dhcp` 对已是 DHCP 的网卡会返回失败（返回码 1）**：
+  原实现总是下发两条命令，遇到这种情况会把整次修复判为失败。现改为按当前状态决定：
+  已是 DHCP 就不下发 address 那条，并且**以读回的实际配置为准**（某条 netsh 报错但状态已达成时按成功算）。
+- **DNS 是否手工设置无法用「列表是否为空」判断**（DHCP 也会下发 DNS）：
+  改为结合 `netsh ... show dnsservers` 的“是否通过 DHCP 配置”与注册表 `NameServer` 值判定，
+  避免把 DHCP 下发的 DNS 误判成手工静态、或把手工静态误判成自动。
+- **中文网卡名乱码**：PowerShell 5.1 中文系统按 GBK 输出，`winutil.run_powershell` 现统一设
+  `[Console]::OutputEncoding = UTF8` 并保留 ANSI 回退，自动识别中文网卡名（如 `以太网`）不再乱码。
+- 新增 `tools/netfix_drill.py`：实机演练脚本（一次 UAC），在未联网的网卡上依次跑
+  「写回公共 DNS → 改自动获取 → 再写回 → 恢复自动」并读回校验。
+- 新增环境变量 `CNL_NO_GUI=1`：强制走命令行分支，供无人值守自检使用（否则 `--watch` 会开界面不退出）。
+
+### 验证（本机实机）
+
+- 测试：全套 **238 项** 通过（`.venv` 内 pytest）。
+- 端到端：`tools/e2e_check.py` 对源码与打包产物各跑一遍，登录 / 状态 / 掉线自动重连 / 断网 / 日志全部 PASS。
+- 实机演练（`tools/netfix_drill.py --adapter 以太网`，该网卡未连接、不影响上网）：
+  写回 `223.5.5.5/1.1.1.1` → 读回一致；改自动获取 → `DHCP=True、手工DNS=False`；来回切换均 PASS。
+- 界面：打包产物实测启动正常，标题显示 v2.0.2，勾选框「DNS自动修复」默认勾上（见 `docs/screenshots/ui-preview-202.png`）。
+
 ## [2.0.1] - 本地迭代版
 
 ### 新增：屏蔽 Windows 开机认证弹窗

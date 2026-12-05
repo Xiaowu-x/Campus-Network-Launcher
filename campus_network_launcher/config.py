@@ -115,6 +115,16 @@ autostart:
 system:
   suppress_portal_popup: false # 屏蔽 Windows 开机时自动弹出的认证页浏览器（需管理员，重启生效）
 
+# 登录失败时自动修复本机 IP / DNS（需管理员授权）
+# 校园网 DNS 会屏蔽部分外网站点，而把 DNS 改成公共 DNS 后认证页又打不开；
+# 打开本项后：登录失败 → 把本机 IP 与 DNS 改为自动获取 → 重试登录 →
+# 认证成功后再把 DNS 写回下面填写的地址。
+ipfix:
+  enabled: true # 是否启用这套自动修复流程
+  interface: auto # auto = 自动识别承载默认路由的网卡；也可填网卡名（如 "以太网" / "WLAN"）
+  backup_dns: [223.5.5.5, 1.1.1.1] # 认证成功后写回的 DNS：第一个为主 DNS，其余为备用
+  wait_after_reset: 6 # 改成自动获取后等待几秒再重试登录（留给 DHCP 重新下发配置）
+
 # ==================== 免抓包模式（可选，强烈推荐） ====================
 # 打开后只需要填学号与密码：程序会自行访问认证页，自动获取
 # wlanuserip / mac / 公钥 等参数，无需再用浏览器抓包。
@@ -171,6 +181,12 @@ DEFAULT_OPTIONS: Dict[str, Any] = {
     'system': {
         'suppress_portal_popup': False,
     },
+    'ipfix': {
+        'enabled': True,
+        'interface': 'auto',
+        'backup_dns': ['223.5.5.5', '1.1.1.1'],
+        'wait_after_reset': 6,
+    },
 }
 
 
@@ -207,7 +223,10 @@ def render_config_text(cfg: Dict[str, Any], *, header: str = '') -> str:
     return header + body
 
 
-def build_config_from_discovery(discovered: Dict[str, Any], *, auto_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def build_config_from_discovery(
+    discovered: Dict[str, Any], *, auto_cfg: Optional[Dict[str, Any]] = None,
+    base_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """由自动探测结果构造一份完整、可写入的配置。"""
 
     cfg: Dict[str, Any] = {
@@ -226,6 +245,10 @@ def build_config_from_discovery(discovered: Dict[str, Any], *, auto_cfg: Optiona
         if key == 'auto':
             continue
         cfg[key] = copy.deepcopy(value)
+    if base_cfg is not None:
+        for key in ('funtion', 'daemon', 'network', 'notify', 'autostart', 'system', 'ipfix'):
+            if key in base_cfg:
+                cfg[key] = copy.deepcopy(base_cfg[key])
     cfg['auto'] = dict(auto_cfg or DEFAULT_OPTIONS['auto'])
     return cfg
 
@@ -283,10 +306,12 @@ def is_profile_incomplete(cfg: Dict[str, Any]) -> bool:
     """
 
     login_data = cfg.get('login_data') or {}
-    if str(login_data.get('queryString') or '').strip():
-        return False
-
     auto = cfg.get('auto') or {}
+    if not bool(auto.get('enabled')) and (
+        str(login_data.get('queryString') or '').strip() or str(login_data.get('password') or '').strip()
+    ):
+        return str(login_data.get('userId') or '').strip() in ('', PLACEHOLDER_USER_ID)
+
     user_id = str(auto.get('user_id') or login_data.get('userId') or '').strip()
     password = str(auto.get('password') or '').strip()
     if not user_id or user_id == PLACEHOLDER_USER_ID:
@@ -317,6 +342,33 @@ def build_profile_fields(
 # 局部写回：只改 auto 段，保留文件其余内容与注释
 # --------------------------------------------------------------------------- #
 AUTO_FIELD_ORDER = ('enabled', 'user_id', 'password', 'service', 'service_options')
+
+
+def _save_text(target: str, text: str, *, backup: bool = True) -> str:
+    """先备份再原子写入配置文本，返回备份文件路径（未备份时为空串）。"""
+
+    backup_path = ''
+    if backup and os.path.isfile(target):
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        backup_path = '%s.bak-%s' % (target, stamp)
+        try:
+            shutil.copy2(target, backup_path)
+        except OSError as exc:
+            raise ConfigError('备份原配置失败：%s' % exc) from exc
+
+    temp_path = target + '.tmp'
+    try:
+        with open(temp_path, 'w', encoding='utf-8') as fp:
+            fp.write(text)
+        os.replace(temp_path, target)
+    except OSError as exc:
+        if os.path.isfile(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        raise ConfigError('写入配置文件失败：%s' % exc) from exc
+    return backup_path
 
 
 def _format_auto_value(key: str, value: Any) -> str:
@@ -400,27 +452,86 @@ def update_auto_fields(path: str, fields: Dict[str, Any], *, backup: bool = True
     if not isinstance(parsed, dict) or not isinstance(parsed.get('auto'), dict):
         raise ConfigError('写入后的配置结构异常，已放弃修改')
 
-    backup_path = ''
-    if backup:
-        stamp = time.strftime('%Y%m%d-%H%M%S')
-        backup_path = '%s.bak-%s' % (target, stamp)
-        try:
-            shutil.copy2(target, backup_path)
-        except OSError as exc:
-            raise ConfigError('备份原配置失败：%s' % exc) from exc
+    backup_path = _save_text(target, new_text, backup=backup)
+    return target, backup_path
 
-    temp_path = target + '.tmp'
+
+def _format_option_value(value: Any) -> str:
+    """把标量选项渲染成 YAML 行内值（与配置文件里已有的写法保持一致）。"""
+
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return str(value)
+    return "'%s'" % str(value if value is not None else '').replace("'", "''")
+
+
+def update_option_field(
+    path: str,
+    section: str,
+    key: str,
+    value: Any,
+    *,
+    backup: bool = True,
+) -> Tuple[str, str]:
+    """修改某个可选段里的一个标量选项（例如 ``ipfix.enabled``）。
+
+    与 ``update_auto_fields`` 一样按行编辑，保留文件其余内容与注释；
+    段或键不存在时自动补上。
+
+    Returns:
+        Tuple[str, str]: (配置文件路径, 备份文件路径；未备份时为空串)
+
+    Raises:
+        ConfigError: 文件不存在、写入后 YAML 校验失败或写入失败（此时原文件不变）。
+    """
+
+    target = os.path.abspath(path)
+    if not os.path.isfile(target):
+        raise ConfigError('配置文件不存在：%s' % target)
+
+    with open(target, 'r', encoding='utf-8') as fp:
+        text = fp.read()
+
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == section + ':' and not line[:1].isspace():
+            start = index
+            break
+
+    rendered = '%s: %s' % (key, _format_option_value(value))
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append('')
+        lines.append(section + ':')
+        lines.append('  ' + rendered)
+        new_text = '\n'.join(lines) + '\n'
+    else:
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            line = lines[index]
+            if line.strip() and not line[:1].isspace():
+                end = index
+                break
+        body = list(lines[start + 1:end])
+        for index, line in enumerate(body):
+            match = re.match(r'^(\s+)([A-Za-z_][A-Za-z0-9_]*):(.*)$', line)
+            if match and match.group(2) == key:
+                body[index] = '%s%s' % (match.group(1), rendered)
+                break
+        else:
+            body.append('  ' + rendered)
+        new_text = '\n'.join(lines[:start + 1] + body + lines[end:]) + '\n'
+
     try:
-        with open(temp_path, 'w', encoding='utf-8') as fp:
-            fp.write(new_text)
-        os.replace(temp_path, target)
-    except OSError as exc:
-        if os.path.isfile(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        raise ConfigError('写入配置文件失败：%s' % exc) from exc
+        parsed = yaml.safe_load(new_text)
+    except yaml.YAMLError as exc:
+        raise ConfigError('写入后的配置无法解析，已放弃修改：%s' % exc) from exc
+    if not isinstance(parsed, dict) or not isinstance(parsed.get(section), dict) or key not in parsed[section]:
+        raise ConfigError('写入后的配置结构异常，已放弃修改')
+
+    backup_path = _save_text(target, new_text, backup=backup)
     return target, backup_path
 
 
@@ -557,6 +668,20 @@ def _as_probe_list(value: Any, default: List[Any]) -> List[Any]:
     return probes or copy.deepcopy(default)
 
 
+def _as_dns_list(value: Any, default: List[str]) -> List[str]:
+    """把 DNS 配置规范成合法 IPv4 列表；全部非法时回退默认值。"""
+
+    from .netcfg import normalize_dns
+
+    if isinstance(value, str):
+        items: List[Any] = [value]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return list(default)
+    return normalize_dns(items) or list(default)
+
+
 def _normalize_options(cfg: Dict[str, Any]) -> None:
     daemon = cfg['daemon']
     daemon['check_interval'] = _as_int(daemon.get('check_interval'), 30, 1)
@@ -603,6 +728,14 @@ def _normalize_options(cfg: Dict[str, Any]) -> None:
     if not isinstance(system, dict):
         cfg['system'] = system = {}
     system['suppress_portal_popup'] = _as_bool(system.get('suppress_portal_popup'), False)
+
+    ipfix = cfg.get('ipfix')
+    if not isinstance(ipfix, dict):
+        cfg['ipfix'] = ipfix = {}
+    ipfix['enabled'] = _as_bool(ipfix.get('enabled'), True)
+    ipfix['interface'] = str(ipfix.get('interface') or 'auto').strip() or 'auto'
+    ipfix['backup_dns'] = _as_dns_list(ipfix.get('backup_dns'), DEFAULT_OPTIONS['ipfix']['backup_dns'])
+    ipfix['wait_after_reset'] = _as_int(ipfix.get('wait_after_reset'), 6, 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -699,7 +832,7 @@ def _validate(cfg: Dict[str, Any]) -> None:
 
     if bool(auto.get('enabled')):
         # 免抓包模式：账号密码来自 auto 段，url / cookie / queryString 都不需要填
-        if not str(auto.get('user_id') or '').strip() and not str(login_data.get('userId') or '').strip():
+        if str(auto.get('user_id') or login_data.get('userId') or '').strip() in ('', PLACEHOLDER_USER_ID):
             raise ProfileIncompleteError('免抓包模式需要填写 auto.user_id（你的学号）。')
         if not str(auto.get('password') or '').strip():
             raise ProfileIncompleteError('免抓包模式需要填写 auto.password（你的密码）。')

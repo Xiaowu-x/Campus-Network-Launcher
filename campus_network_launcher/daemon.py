@@ -19,8 +19,9 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from . import network, winutil
+from . import config as config_module, network, winutil
 from .eportal import AuthResult, EportalClient
+from .netcfg import IPv4Repair
 from .notify import Notifier
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ EVENT_LOGOUT_FAIL = 'logout_fail'
 EVENT_KEEPALIVE = 'keepalive'
 EVENT_SERVICE_REJECTED = 'service_rejected'
 EVENT_SERVICE_SUSPECTED = 'service_suspected'
+# 本机 IP / DNS 的自动修复（登录失败 → 改自动；认证成功 → 写回指定 DNS）
+EVENT_NET_REPAIR = 'net_repair'
 # 认证成功后多久内仍不通，才认定为疑似服务商不对（秒）
 SUSPECT_WINDOW_SECONDS = 90
 
@@ -62,6 +65,7 @@ class Daemon:
         ask_disconnect: Optional[Callable[[], bool]] = None,
         listener: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         stop_event: Optional[threading.Event] = None,
+        repair: Optional[Any] = None,
     ) -> None:
         daemon_cfg = cfg.get('daemon', {})
         self.cfg = cfg
@@ -116,14 +120,24 @@ class Daemon:
         self._login_ok_at: Optional[float] = None
         self._unreachable_after_login = 0
 
+        # 本机 IP/DNS 修复：同一轮连续失败里只动一次系统设置，避免反复弹 UAC；
+        # 一旦登录成功就重置，下次掉线可以再修一次。
+        self.repair = repair if repair is not None else IPv4Repair(cfg, logger=self.log)
+        self._net_reset_done = False
+
     # ------------------------------------------------------------------ #
     # 默认探测实现
     # ------------------------------------------------------------------ #
     def _default_online_probe(self) -> network.ProbeResult:
         return network.is_online(self.probes, self.probe_timeout)
 
+    @property
+    def has_saved_server(self) -> bool:
+        """模板中的地址不是认证服务器，不能用于认证或断网请求。"""
+        return bool(self.server and self.server.rstrip('/') != 'http://127.0.0.1')
+
     def _default_reach_probe(self) -> bool:
-        return network.can_reach(self.server, self.probe_timeout)
+        return self.has_saved_server and network.can_reach(self.server, self.probe_timeout)
 
     def _default_ask_disconnect(self) -> bool:
         return winutil.ask_yes_no('设备目前已联网，是否需要断网？', '网络已连接')
@@ -169,7 +183,11 @@ class Daemon:
     def _login(self) -> AuthResult:
         """执行一次登录；免抓包模式下会先自动发现认证参数。"""
 
+        if config_module.is_profile_incomplete(self.cfg):
+            return AuthResult(False, error='请先完成账号设置')
         if self._auto_portal is None:
+            if not self.has_saved_server:
+                return AuthResult(False, error='尚未获取认证服务器地址，请先完成自动配置')
             return self._client.login()
 
         auto = self.cfg.get('auto') or {}
@@ -177,11 +195,111 @@ class Daemon:
         password = str(auto.get('password') or '')
         service = str(auto.get('service') or '')
         try:
+            if not self.has_saved_server:
+                if self._online_probe().online:
+                    return AuthResult(True, 'success', '当前已联网，待下次需要认证时获取参数')
+                discovered = self._auto_portal.setup_config(user_id, password, service)
+                new_cfg = config_module.build_config_from_discovery(discovered, auto_cfg=auto, base_cfg=self.cfg)
+                path = self.cfg.get('_config_path')
+                if path:
+                    config_module.save_config(path, new_cfg, header=config_module.discovered_header(discovered))
+                self.cfg.update(new_cfg)
+                self.server = str(self.cfg['url']['server'])
+                self._client = EportalClient(self.cfg, logger=self.log)
             return self._auto_portal.login(user_id, password, service)
         except Exception as exc:
             message = '%s: %s' % (type(exc).__name__, exc)
             self.log.warning('免抓包登录失败：%s', message)
             return AuthResult(False, status=None, error=message)
+
+    # ------------------------------------------------------------------ #
+    # 登录失败时的本机 IP / DNS 自修复
+    # ------------------------------------------------------------------ #
+    def _login_with_repair(self) -> AuthResult:
+        """登录；失败时先把本机 IP 与 DNS 改成自动获取，再重试一次。
+
+        背景：校园网 DNS 会屏蔽 GitHub 等站点，把 DNS 换成公共 DNS 后认证页又
+        打不开，于是自动登录会一直失败。这里的顺序是：登录失败 → 改成自动获取
+        → 等 DHCP 重新下发配置 → 再登录一次 → 成功后把 DNS 写回公共 DNS。
+
+        同一条失败链只改一次系统设置（``_net_reset_done``），避免参数错误时
+        反复弹 UAC；登录成功后会清掉标记，下次掉线可以再修一次。
+        """
+
+        result = self._login()
+        if not self.has_saved_server or config_module.is_profile_incomplete(self.cfg):
+            return result
+        if result.ok:
+            self._net_reset_done = False
+            self._apply_backup_dns()
+            return result
+
+        if not self.repair.enabled or self._net_reset_done:
+            return result
+
+        self._net_reset_done = True
+        self.log.warning(
+            '登录失败（%s），尝试把本机 IP 与 DNS 改为自动获取后重试',
+            result.error or result.message or '未知原因',
+        )
+        repair = self.repair.to_automatic()
+        if not repair.ok:
+            self.log.warning('把 IP/DNS 改为自动获取失败：%s', repair.message)
+            self._notifier.warn(
+                '未能自动修复网络',
+                '%s\n可手动把网卡 IP 与 DNS 改为自动获取后重试。' % repair.message,
+            )
+            self._emit(EVENT_NET_REPAIR, stage='automatic', ok=False, message=repair.message)
+            return result
+
+        self.log.info('%s，%.0f 秒后重试登录', repair.message, self.repair.wait_after_reset)
+        self._emit(EVENT_NET_REPAIR, stage='automatic', ok=True, message=repair.message)
+        if self._stop:
+            return result
+        self._sleep(self.repair.wait_after_reset)
+        if self._stop:
+            return result
+
+        retry = self._login()
+        if retry.ok:
+            self._net_reset_done = False
+            self._apply_backup_dns()
+        return retry
+
+    def _apply_backup_dns(self) -> None:
+        """认证成功后把 DNS 写回配置里的公共 DNS（已经是就不动）。"""
+
+        servers = '/'.join(getattr(self.repair, 'backup_dns', None) or [])
+        if not self.repair.enabled or not servers:
+            return
+
+        repair = self.repair.apply_backup_dns()
+        if repair.ok and not repair.changed:
+            self.log.debug('%s', repair.message)
+            return
+        if repair.ok:
+            self.log.info('%s', repair.message)
+        else:
+            self.log.warning('把 DNS 设为 %s 失败：%s', servers, repair.message)
+            self._notifier.warn(
+                '未能恢复 DNS 设置',
+                '%s\n可手动把 DNS 改为 %s。' % (repair.message, servers),
+            )
+        self._emit(
+            EVENT_NET_REPAIR,
+            stage='backup_dns',
+            ok=repair.ok,
+            message=repair.message,
+            dns=list(self.repair.backup_dns),
+        )
+
+    def set_net_repair_enabled(self, enabled: bool) -> None:
+        """开关「登录失败自动修复 IP/DNS」（界面勾选框调用，立即生效）。"""
+
+        self.repair.enabled = bool(enabled)
+        if not enabled:
+            self._net_reset_done = False
+        self.log.info('登录失败自动修复 IP/DNS：%s', '已开启' if enabled else '已关闭')
 
     # ------------------------------------------------------------------ #
     # 服务商相关（失败重试）
@@ -250,7 +368,7 @@ class Daemon:
         """执行一次登录认证。"""
 
         self.log.info('开始登录认证：%s', self.server)
-        result = self._login()
+        result = self._login_with_repair()
         if result.ok:
             self.failures = 0
             message = result.message or '已联网'
@@ -271,6 +389,11 @@ class Daemon:
         """执行一次断网（下线）。"""
 
         self.log.info('开始断网请求：%s', self.server)
+        if not self.has_saved_server or config_module.is_profile_incomplete(self.cfg):
+            message = '尚未获取认证参数，请通过原校园网认证页面下线，勿向模板地址发送断网请求。'
+            self._emit(EVENT_LOGOUT_FAIL, message=message)
+            self.log.warning('%s', message)
+            return EXIT_AUTH_FAILED
         result = self._client.logout()
         if result.ok:
             message = result.message or '断网成功！'
@@ -310,7 +433,10 @@ class Daemon:
                 None 表示弹出对话框询问用户（旧版行为）。
         """
 
-        if self.check_school_network and not self._reach_probe():
+        if config_module.is_profile_incomplete(self.cfg):
+            self.log.warning('账号未配置，暂不启动认证守护')
+            return EXIT_AUTH_FAILED
+        if self.check_school_network and not (self.auto_enabled and not self.has_saved_server) and not self._reach_probe():
             self._notifier.warn(
                 '非校园网环境',
                 '当前不在校园网环境，10 秒后重新检测\n'
@@ -356,6 +482,9 @@ class Daemon:
             keepalive_interval=self.keepalive_interval,
         )
 
+        if config_module.is_profile_incomplete(self.cfg):
+            self.log.warning('账号未配置，暂不启动认证守护')
+            return EXIT_AUTH_FAILED
         iterations = 0
         while not self._stop:
             iterations += 1
@@ -382,7 +511,7 @@ class Daemon:
             # 认证成功但网络仍不通 → 可能是服务商选错（服务器不会报错）
             self._maybe_emit_service_suspected()
 
-            if self.check_school_network and not self._reach_probe():
+            if self.check_school_network and not (self.auto_enabled and not self.has_saved_server) and not self._reach_probe():
                 self.log.info(
                     '未检测到校园网认证服务器（%s），%.0fs 后重新检测（不发起认证）',
                     self.server,
@@ -401,7 +530,7 @@ class Daemon:
         """掉线后的一次重连尝试，内部完成退避等待。"""
 
         self.log.info('检测到未联网，开始第 %d 次重连尝试…', self.failures + 1)
-        result = self._login()
+        result = self._login_with_repair()
 
         if result.ok:
             self.failures = 0

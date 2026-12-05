@@ -199,3 +199,35 @@ def test_shutdown_is_safe_without_watch(config_factory, server):
     controller.shutdown(timeout=1)
     controller.shutdown(timeout=1)
     assert controller.watching is False
+
+
+def test_net_repair_toggle_persists_to_config(config_factory, server):
+    from campus_network_launcher import config as config_module
+
+    cfg = make_config(config_factory, server)
+    assert cfg['ipfix']['enabled'] is False  # conftest 模板默认关闭，避免测试改系统设置
+    controller = AppController(cfg)
+
+    assert controller.net_repair_enabled() is False
+    message = controller.set_net_repair(True)
+
+    assert '已开启' in message
+    assert controller.net_repair_enabled() is True
+    assert controller.daemon.repair.enabled is True
+    reloaded = config_module.load_config(cfg['_config_path'])
+    assert reloaded['ipfix']['enabled'] is True
+
+    message = controller.set_net_repair(False)
+    assert '已关闭' in message
+    assert config_module.load_config(cfg['_config_path'])['ipfix']['enabled'] is False
+
+
+def test_net_repair_event_updates_last_message(config_factory, server):
+    controller = AppController(make_config(config_factory, server))
+
+    controller._on_daemon_event('net_repair', {'stage': 'automatic', 'ok': True, 'message': '已改为自动获取'})
+
+    event = controller.poll_event()
+    assert event is not None
+    assert event.kind == 'net_repair'
+    assert '自动获取' in controller.last_message

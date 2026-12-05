@@ -82,6 +82,7 @@ class AppWindow:
         self._wizard: Optional[SetupWizard] = None
         self._picker: Optional[ServicePicker] = None
         self._last_synced_service = ''
+        self._start_watching_after_setup = start_watching
 
         self.root = tk.Tk()
         self.root.title('Campus Network Launcher v%s - by:Xiaowu' % __version__)
@@ -100,26 +101,17 @@ class AppWindow:
         elif start_hidden:
             self.log.info('首次使用：强制显示窗口以完成账号设置')
 
-        if start_watching:
-            if self.controller.start_watch():
-                self._append_log('已自动开始守护模式（掉线会自动重连）', 'ok')
-            else:
-                self._append_log('守护模式已在运行', 'warn')
-
         self.root.after(POLL_INTERVAL_MS, self._pump)
-        self.root.after(150, self.controller.refresh_status)
-        # 首次运行：先让用户填写账号与服务商
         if self.controller.needs_profile:
             self._append_log('首次使用：请在弹出的窗口里填写学号、密码并选择服务商', 'warn')
             self.root.after(400, self._open_setup_wizard)
-        # 保存配置后重启进入：自动完成一键配置
-        elif bootstrap_on_start:
-            self._append_log('程序已重启，正在自动完成认证配置…', 'warn')
-            self.root.after(800, self.controller.bootstrap_first_run)
-        # 已配置但尚未抓包时，自动获取参数并写回配置
-        elif self.controller.needs_auto_setup():
-            self._append_log('检测到还未抓包，正在自动获取认证参数…', 'warn')
-            self.root.after(600, self.controller.auto_setup)
+        elif bootstrap_on_start or (start_watching and self.controller.needs_auto_setup()):
+            self._append_log('正在初始化认证配置…', 'info')
+            self.root.after(100, self._bootstrap_in_process)
+        else:
+            if start_watching and self.controller.start_watch():
+                self._append_log('已自动开始守护模式（掉线会自动重连）', 'ok')
+            self.root.after(150, self.controller.refresh_status)
 
     # ------------------------------------------------------------------ #
     # 界面构建
@@ -255,6 +247,16 @@ class AppWindow:
         )
         self.suppress_check.grid(row=1, column=2, sticky='w', padx=(0, 8), pady=3)
 
+        # 登录失败时自动把 IP/DNS 改自动（成功后写回公共 DNS）
+        self.netfix_var = tk.BooleanVar(value=self.controller.net_repair_enabled())
+        self.netfix_check = ttk.Checkbutton(
+            panel,
+            text='DNS自动修复',
+            variable=self.netfix_var,
+            command=self._on_toggle_net_repair,
+        )
+        self.netfix_check.grid(row=1, column=3, sticky='w', padx=(0, 8), pady=3)
+
         ttk.Button(panel, text='打开日志', width=12, command=self._on_open_log).grid(
             row=2, column=0, padx=(0, 8), pady=3
         )
@@ -366,6 +368,8 @@ class AppWindow:
             detail = event.data.get('online_detail') or ''
             message = '状态已刷新：%s（%s）' % ('已联网' if event.data.get('online') else '未联网', detail)
             tag = 'ok' if event.data.get('online') else 'warn'
+        elif event.kind == 'net_repair':
+            tag = 'ok' if event.data.get('ok') else 'warn'
         else:
             tag = EVENT_TAGS.get(event.kind, 'info')
 
@@ -395,7 +399,8 @@ class AppWindow:
     def _refresh_dynamic(self) -> None:
         controller = self.controller
 
-        self.user_var.set(controller.user_id or '-')
+        self.server_var.set(controller.server if controller.daemon.has_saved_server else '待获取认证服务器')
+        self.user_var.set(controller.user_id if not controller.needs_profile else '待设置')
         # 只在配置里的服务商真的变化时同步下拉框，避免覆盖用户正在编辑的值
         service_text = controller.current_service() or '(默认)'
         if service_text != self._last_synced_service:
@@ -460,7 +465,7 @@ class AppWindow:
         if '已保存' in message:
             self.user_var.set(self.controller.user_id or user_id)
             self.service_var.set(self.controller.current_service() or '(默认)')
-            self.root.after(200, self._restart_and_bootstrap)
+            self.root.after(200, self._bootstrap_in_process)
 
     def _maybe_auto_setup(self) -> None:
         if self.controller.needs_auto_setup():
@@ -494,37 +499,34 @@ class AppWindow:
             self.suppress_var.set(not want)
         self.suppress_var.set(self.controller.suppress_portal_popup_enabled())
 
-    def _restart_and_bootstrap(self) -> None:
-        """保存配置后重启程序，由新进程自动完成一键配置。"""
-
-        import subprocess
-        import sys as _sys
-
-        self._append_log('配置已保存，正在重启程序并自动完成认证…')
-        try:
-            self.root.update_idletasks()
-        except tk.TclError:  # pragma: no cover
-            pass
-
-        if getattr(_sys, 'frozen', False):
-            command = [_sys.executable, '--bootstrap']
-            workdir = os.path.dirname(_sys.executable)
-        else:
-            command = [_sys.executable, '-m', 'campus_network_launcher', '--bootstrap']
-            workdir = os.path.dirname(os.path.abspath(self.controller.config_path or os.getcwd()))
-        if self.controller.config_path:
-            command.extend(['--config', self.controller.config_path])
-
-        try:
-            self.controller.shutdown()
-            subprocess.Popen(command, cwd=workdir or None)
-        except Exception as exc:
-            self._append_log(
-                '自动重启失败：%s\n请手动关闭后重新打开程序，重启后会自动完成认证。' % exc,
-                'error',
-            )
+    def _bootstrap_in_process(self) -> None:
+        """在当前进程内重新加载配置，避免重启后复用旧打包临时目录。"""
+        if self._closing:
             return
-        self.quit()
+        if self.controller.busy or self.controller.watching:
+            if self.controller.watching:
+                self.controller.stop_watch()
+            self.root.after(200, self._bootstrap_in_process)
+            return
+        message = self.controller.reload_config()
+        if '失败' in message:
+            self._append_log(message, 'error')
+            return
+        if self.controller.needs_profile:
+            self._open_setup_wizard()
+            return
+        if self.controller.bootstrap_first_run():
+            self.root.after(200, self._finish_bootstrap)
+
+    def _finish_bootstrap(self) -> None:
+        if self._closing:
+            return
+        if self.controller.busy:
+            self.root.after(200, self._finish_bootstrap)
+            return
+        if self._start_watching_after_setup and not self.controller.needs_profile:
+            self.controller.start_watch()
+        self.controller.refresh_status()
 
     def _request_services(self, done) -> None:
         """请求后台抓取服务商列表（结果通过 services 事件回到主线程）。"""
@@ -559,6 +561,9 @@ class AppWindow:
     # 动作
     # ------------------------------------------------------------------ #
     def _on_login(self) -> None:
+        if self.controller.needs_profile:
+            self._open_setup_wizard()
+            return
         if not self.controller.login_now():
             self._append_log('已有任务在执行，请稍候…', 'warn')
 
@@ -626,6 +631,14 @@ class AppWindow:
             self.root.configure(cursor='')
         self._append_log(message.replace('\n', ' '), 'ok' if want else 'info')
         self.autostart_var.set(self.controller.autostart_enabled())
+
+    def _on_toggle_net_repair(self) -> None:
+        """DNS 自动修复：勾选后登录失败时把 IP/DNS 改为自动获取，认证成功再写回公共 DNS。"""
+
+        want = bool(self.netfix_var.get())
+        message = self.controller.set_net_repair(want)
+        self._append_log(message, 'warn' if '失败' in message else ('ok' if want else 'info'))
+        self.netfix_var.set(self.controller.net_repair_enabled())
 
     def _open_path_with_feedback(self, path: str, label: str) -> None:
         """打开文件并给出一致的界面反馈（成功/回退/失败都写日志）。"""

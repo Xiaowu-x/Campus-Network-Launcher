@@ -70,7 +70,7 @@ class SetupWizard(tk.Toplevel):
         self.service_var = tk.StringVar(value=(service or options[0]).strip())
         self.show_password_var = tk.BooleanVar(value=False)
         self.hint_var = tk.StringVar(
-            value='点「一键执行」会保存配置、自动重启程序并完成认证（可能需要短暂断网）'
+            value='点「一键执行」会保存配置并直接初始化认证；已联网时保留当前连接'
         )
 
         self._build(options)

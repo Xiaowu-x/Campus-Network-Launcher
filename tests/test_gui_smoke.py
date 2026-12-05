@@ -112,3 +112,50 @@ def test_open_config_missing_path_is_reported(config_factory, monkeypatch):
         assert '找不到配置文件' in window.log_text.get('1.0', 'end')
     finally:
         window.quit()
+
+
+def test_net_repair_checkbox_toggles_feature(config_factory):
+    from campus_network_launcher.gui.app import AppWindow
+    from campus_network_launcher.gui.controller import AppController
+
+    cfg = config_factory(extra='notify:\n  toast: false\n')
+    controller = AppController(cfg)
+    window = AppWindow(controller, start_watching=False, start_hidden=True)
+
+    try:
+        # conftest 模板里 ipfix 默认关闭，所以两边的初始值都是「未勾选」
+        assert window.netfix_check.cget('text') == 'DNS自动修复'
+        assert bool(window.netfix_var.get()) is False
+
+        window.netfix_var.set(True)
+        window._on_toggle_net_repair()
+        assert controller.net_repair_enabled() is True
+        assert bool(window.netfix_var.get()) is True
+
+        window.netfix_var.set(False)
+        window._on_toggle_net_repair()
+        assert controller.net_repair_enabled() is False
+        assert bool(window.netfix_var.get()) is False
+
+        # 勾选框应排在「屏蔽开机弹窗」右边
+        window.root.update_idletasks()
+        assert window.netfix_check.winfo_rootx() > window.suppress_check.winfo_rootx()
+    finally:
+        window.quit()
+
+
+def test_net_repair_checkbox_checked_by_default(config_factory):
+    """没写过 ipfix 段的配置（默认值 enabled=true）里，勾选框应该是勾上的。"""
+
+    from campus_network_launcher.gui.app import AppWindow
+    from campus_network_launcher.gui.controller import AppController
+
+    cfg = config_factory(ipfix_enabled=True)
+    controller = AppController(cfg)
+    window = AppWindow(controller, start_watching=False, start_hidden=True)
+
+    try:
+        assert controller.net_repair_enabled() is True
+        assert bool(window.netfix_var.get()) is True
+    finally:
+        window.quit()

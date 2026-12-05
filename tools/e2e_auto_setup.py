@@ -52,6 +52,8 @@ def main() -> int:
             'headers': {},
             'network': {'probes': [server.base_url + '/generate_204'], 'timeout': 3},
             'auto': {'enabled': True, 'user_id': '2023000001', 'password': 'secret123', 'service': '中国电信'},
+            # 测试期间不修改真实系统设置
+            'ipfix': {'enabled': False},
         }
         with open(config_path, 'w', encoding='utf-8') as fp:
             yaml.safe_dump(initial, fp, allow_unicode=True, sort_keys=False)
