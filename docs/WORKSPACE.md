@@ -89,6 +89,12 @@ cd D:\Xiaowu\Documents\.qywork\项目开发-校园网登录自动化
 
 - **远程仓库**：`origin` = https://github.com/Xiaowu-x/Campus-Network-Launcher（公开仓库）。
   源码与文档推 `main`，每个版本打同名 tag（如 `v2.0.2`）；二进制不入库，按本节下面的约定本机产出。
+- **发布 Release**：用仓库外的便携版 gh（`.local\gh\bin\gh.exe`，不入库）执行；登录方式是浏览器设备码：
+  `gh auth login --hostname github.com --git-protocol https --web`，token 存 Windows 凭据管理器，不需要交 PAT。
+  创建命令（**必须带 `-R Xiaowu-x/Campus-Network-Launcher`**，否则 gh 会去 upstream 找 tag）：
+  `.local\gh\bin\gh.exe release create v<版本> -R Xiaowu-x/Campus-Network-Launcher --title "..." --notes-file <说明.md> <附件...>`
+- **Release 附件名必须用 ASCII 点分格式**（`Campus.Network.Launcher.v<版本>.windows-x64.zip` / `.source.zip`），
+  沿用历史 v2.0.0 / v2.0.1；实测中文文件名上传会返回 `HTTP 404`。本机交付目录里的中文名 zip 与附件内容逐字节一致，上传前复制过去改名即可。
 - **部署目录：`D:\Campus Network Launcher 2`**，当作正式安装路径用（无中文、无版本号的干净路径）。
 - 该目录**只放最新版**：换成新版本时先清掉旧版文件，不允许新旧混放。
 - 目录结构同安装目录，共 6 项：
