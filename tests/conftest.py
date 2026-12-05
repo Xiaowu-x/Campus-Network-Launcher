@@ -19,6 +19,19 @@ from campus_network_launcher.eportal import AuthResult  # noqa: E402
 from campus_network_launcher.netcfg import RepairResult  # noqa: E402
 from campus_network_launcher.network import ProbeResult  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _reset_network_recover_slot():
+    """每个测试开始前后都清空「网络修复」的进程级限频记录。"""
+
+    from campus_network_launcher import daemon as daemon_module
+
+    daemon_module.reset_recover_slot()
+    daemon_module.reset_dns_suppress()
+    yield
+    daemon_module.reset_recover_slot()
+    daemon_module.reset_dns_suppress()
+
 # 与用户正在使用的 v3 配置结构一致（值已脱敏）
 BASE_CONFIG_TEMPLATE = '''\
 main:

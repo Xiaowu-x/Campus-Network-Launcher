@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 
 from . import winutil
@@ -24,11 +25,16 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 CONFIG_VERSION = 3
+# 配置备份统一存放的子目录（相对配置文件所在目录）
+BACKUP_DIR_NAME = 'backups'
 CONFIG_FILENAME = 'config.yml'
 PLACEHOLDER_USER_ID = '00000000000'
 ENV_CONFIG_PATH = 'RUJIE_EPORTA_CONFIG'
 
 log = logging.getLogger(__name__)
+
+# 配置写入互斥：界面多个后台任务可能同时改 config.yml
+_WRITE_LOCK = threading.RLock()
 
 
 class ConfigError(Exception):
@@ -120,10 +126,17 @@ system:
 # 打开本项后：登录失败 → 把本机 IP 与 DNS 改为自动获取 → 重试登录 →
 # 认证成功后再把 DNS 写回下面填写的地址。
 ipfix:
-  enabled: true # 是否启用这套自动修复流程
+  enabled: false # 是否启用自动修复（默认关闭，界面「DNS自动修复」勾选开启）：
+                 # 登录失败 / 连不上认证服务器 / 刷新不到认证地址时，把 IP 与 DNS 改为自动获取，
+                 # 认证成功（或确认已联网）后再写回 backup_dns
   interface: auto # auto = 自动识别承载默认路由的网卡；也可填网卡名（如 "以太网" / "WLAN"）
   backup_dns: [223.5.5.5, 1.1.1.1] # 认证成功后写回的 DNS：第一个为主 DNS，其余为备用
   wait_after_reset: 6 # 改成自动获取后等待几秒再重试登录（留给 DHCP 重新下发配置）
+
+# 只在指定的 Wi-Fi 上自动登录（主界面右上角「自动登录网络」下拉框可改）
+wifi:
+  ssid: '' # 目标 Wi-Fi 名称；留空 = 不限制，任何网络都尝试自动登录
+  auto_connect: true # 目标 Wi-Fi 已保存但当前没连上时，尝试主动连接它
 
 # ==================== 免抓包模式（可选，强烈推荐） ====================
 # 打开后只需要填学号与密码：程序会自行访问认证页，自动获取
@@ -182,10 +195,14 @@ DEFAULT_OPTIONS: Dict[str, Any] = {
         'suppress_portal_popup': False,
     },
     'ipfix': {
-        'enabled': True,
+        'enabled': False,
         'interface': 'auto',
         'backup_dns': ['223.5.5.5', '1.1.1.1'],
         'wait_after_reset': 6,
+    },
+    'wifi': {
+        'ssid': '',
+        'auto_connect': True,
     },
 }
 
@@ -246,7 +263,7 @@ def build_config_from_discovery(
             continue
         cfg[key] = copy.deepcopy(value)
     if base_cfg is not None:
-        for key in ('funtion', 'daemon', 'network', 'notify', 'autostart', 'system', 'ipfix'):
+        for key in ('funtion', 'daemon', 'network', 'notify', 'autostart', 'system', 'ipfix', 'wifi'):
             if key in base_cfg:
                 cfg[key] = copy.deepcopy(base_cfg[key])
     cfg['auto'] = dict(auto_cfg or DEFAULT_OPTIONS['auto'])
@@ -271,28 +288,8 @@ def save_config(
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
 
-    backup_path = ''
-    if backup and os.path.isfile(target):
-        stamp = time.strftime('%Y%m%d-%H%M%S')
-        backup_path = '%s.bak-%s' % (target, stamp)
-        try:
-            shutil.copy2(target, backup_path)
-        except OSError as exc:
-            raise ConfigError('备份原配置失败（%s）：%s' % (target, exc)) from exc
-
     text = render_config_text(_public_config(cfg), header=header)
-    temp_path = target + '.tmp'
-    try:
-        with open(temp_path, 'w', encoding='utf-8') as fp:
-            fp.write(text)
-        os.replace(temp_path, target)
-    except OSError as exc:
-        if os.path.isfile(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        raise ConfigError('写入配置文件失败（%s）：%s' % (target, exc)) from exc
+    backup_path = _save_text(target, text, backup=backup)
     return target, backup_path
 
 
@@ -345,30 +342,40 @@ AUTO_FIELD_ORDER = ('enabled', 'user_id', 'password', 'service', 'service_option
 
 
 def _save_text(target: str, text: str, *, backup: bool = True) -> str:
-    """先备份再原子写入配置文本，返回备份文件路径（未备份时为空串）。"""
+    """先备份再原子写入配置文本，返回备份文件路径（未备份时为空串）。
 
-    backup_path = ''
-    if backup and os.path.isfile(target):
-        stamp = time.strftime('%Y%m%d-%H%M%S')
-        backup_path = '%s.bak-%s' % (target, stamp)
-        try:
-            shutil.copy2(target, backup_path)
-        except OSError as exc:
-            raise ConfigError('备份原配置失败：%s' % exc) from exc
+    写文件统一走这里，并持有 ``_WRITE_LOCK``（可重入，允许外层已加锁）。
+    """
 
-    temp_path = target + '.tmp'
-    try:
-        with open(temp_path, 'w', encoding='utf-8') as fp:
-            fp.write(text)
-        os.replace(temp_path, target)
-    except OSError as exc:
-        if os.path.isfile(temp_path):
+    with _WRITE_LOCK:
+        backup_path = ''
+        if backup and os.path.isfile(target):
+            # 所有备份统一放进配置目录下的 backups/，避免和程序文件混在一起
+            backup_dir = os.path.join(os.path.dirname(target), BACKUP_DIR_NAME)
             try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        raise ConfigError('写入配置文件失败：%s' % exc) from exc
-    return backup_path
+                os.makedirs(backup_dir, exist_ok=True)
+            except OSError as exc:
+                raise ConfigError('创建备份目录失败：%s' % exc) from exc
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            backup_path = os.path.join(backup_dir, '%s.bak-%s' % (os.path.basename(target), stamp))
+            try:
+                shutil.copy2(target, backup_path)
+            except OSError as exc:
+                raise ConfigError('备份原配置失败：%s' % exc) from exc
+
+        temp_path = target + '.tmp'
+        try:
+            with open(temp_path, 'w', encoding='utf-8') as fp:
+                fp.write(text)
+            os.replace(temp_path, target)
+        except OSError as exc:
+            if os.path.isfile(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            raise ConfigError('写入配置文件失败：%s' % exc) from exc
+        return backup_path
 
 
 def _format_auto_value(key: str, value: Any) -> str:
@@ -466,6 +473,41 @@ def _format_option_value(value: Any) -> str:
     return "'%s'" % str(value if value is not None else '').replace("'", "''")
 
 
+def _set_key_in_lines(lines: List[str], section: str, key: str, value: Any) -> List[str]:
+    """在配置文本的行列表里设置 ``section.key``，返回新的行列表（保留注释与其余内容）。"""
+
+    rendered = '%s: %s' % (key, _format_option_value(value))
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == section + ':' and not line[:1].isspace():
+            start = index
+            break
+
+    if start is None:
+        result = list(lines)
+        if result and result[-1].strip():
+            result.append('')
+        result.append(section + ':')
+        result.append('  ' + rendered)
+        return result
+
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if line.strip() and not line[:1].isspace():
+            end = index
+            break
+    body = list(lines[start + 1:end])
+    for index, line in enumerate(body):
+        match = re.match(r'^(\s+)([A-Za-z_][A-Za-z0-9_]*):(.*)$', line)
+        if match and match.group(2) == key:
+            body[index] = '%s%s' % (match.group(1), rendered)
+            break
+    else:
+        body.append('  ' + rendered)
+    return list(lines[:start + 1]) + body + list(lines[end:])
+
+
 def update_option_field(
     path: str,
     section: str,
@@ -474,10 +516,24 @@ def update_option_field(
     *,
     backup: bool = True,
 ) -> Tuple[str, str]:
-    """修改某个可选段里的一个标量选项（例如 ``ipfix.enabled``）。
+    """修改某个可选段里的一个标量选项（例如 ``ipfix.enabled``）。"""
 
-    与 ``update_auto_fields`` 一样按行编辑，保留文件其余内容与注释；
-    段或键不存在时自动补上。
+    return update_sections(path, {section: {key: value}}, backup=backup)
+
+
+def update_sections(
+    path: str,
+    updates: Dict[str, Dict[str, Any]],
+    *,
+    backup: bool = True,
+) -> Tuple[str, str]:
+    """按行修改多个段里的若干标量，保留文件其余内容与注释。
+
+    刷新认证地址时需要同时改 ``url.server`` / ``headers.Referer`` /
+    ``login_data.queryString``，一次写入只生成一个备份。
+
+    Args:
+        updates: ``{"段名": {"键": 值}}``，值只能是标量（bool / int / str）。
 
     Returns:
         Tuple[str, str]: (配置文件路径, 备份文件路径；未备份时为空串)
@@ -487,52 +543,89 @@ def update_option_field(
     """
 
     target = os.path.abspath(path)
+    if not updates:
+        raise ConfigError('没有需要写入的配置项')
+    with _WRITE_LOCK:
+        return _update_sections_locked(target, updates, backup=backup)
+
+
+def _update_sections_locked(
+    target: str,
+    updates: Dict[str, Dict[str, Any]],
+    *,
+    backup: bool,
+) -> Tuple[str, str]:
+    """在持有写锁的前提下按行修改配置（实现细节，调用方不要直接用）。"""
+
     if not os.path.isfile(target):
         raise ConfigError('配置文件不存在：%s' % target)
 
     with open(target, 'r', encoding='utf-8') as fp:
         text = fp.read()
 
-    lines = text.splitlines()
-    start = None
-    for index, line in enumerate(lines):
-        if line.strip() == section + ':' and not line[:1].isspace():
-            start = index
-            break
+    try:
+        before = yaml.safe_load(text)
+    except yaml.YAMLError:
+        before = None
 
-    rendered = '%s: %s' % (key, _format_option_value(value))
-    if start is None:
-        if lines and lines[-1].strip():
-            lines.append('')
-        lines.append(section + ':')
-        lines.append('  ' + rendered)
-        new_text = '\n'.join(lines) + '\n'
-    else:
-        end = len(lines)
-        for index in range(start + 1, len(lines)):
-            line = lines[index]
-            if line.strip() and not line[:1].isspace():
-                end = index
-                break
-        body = list(lines[start + 1:end])
-        for index, line in enumerate(body):
-            match = re.match(r'^(\s+)([A-Za-z_][A-Za-z0-9_]*):(.*)$', line)
-            if match and match.group(2) == key:
-                body[index] = '%s%s' % (match.group(1), rendered)
-                break
-        else:
-            body.append('  ' + rendered)
-        new_text = '\n'.join(lines[:start + 1] + body + lines[end:]) + '\n'
+    lines = text.splitlines()
+    for section, fields in updates.items():
+        for key, value in fields.items():
+            lines = _set_key_in_lines(lines, section, key, value)
+    new_text = '\n'.join(lines) + '\n'
 
     try:
         parsed = yaml.safe_load(new_text)
     except yaml.YAMLError as exc:
         raise ConfigError('写入后的配置无法解析，已放弃修改：%s' % exc) from exc
-    if not isinstance(parsed, dict) or not isinstance(parsed.get(section), dict) or key not in parsed[section]:
+    if not isinstance(parsed, dict):
         raise ConfigError('写入后的配置结构异常，已放弃修改')
+    for section, fields in updates.items():
+        section_data = parsed.get(section)
+        if not isinstance(section_data, dict) or any(key not in section_data for key in fields):
+            raise ConfigError('写入后的配置结构异常，已放弃修改')
+    if isinstance(before, dict) and not _only_updates_changed(before, parsed, updates):
+        raise ConfigError('写入后的配置有其他字段被改动，已放弃修改')
+    for section, fields in updates.items():
+        for key, value in fields.items():
+            if str(parsed.get(section, {}).get(key)) != str(value):
+                raise ConfigError('写入后的 %s.%s 与预期不符，已放弃修改' % (section, key))
 
     backup_path = _save_text(target, new_text, backup=backup)
     return target, backup_path
+
+
+def _only_updates_changed(
+    before: Dict[str, Any],
+    after: Dict[str, Any],
+    updates: Dict[str, Dict[str, Any]],
+) -> bool:
+    """确认写入只改了 ``updates`` 里的键，其余内容一字未动。
+
+    按行编辑靠缩进识别段落，遇到行内映射、重复段这类非标准写法时可能误改，
+    所以写入前先记下解析结果，写入后对比：除目标键外出现差异就放弃本次写入。
+    """
+
+    target_sections = {section for section, fields in updates.items() if fields}
+    for section in set(before) | set(after):
+        left = before.get(section)
+        right = after.get(section)
+        if section not in target_sections:
+            if left != right:
+                return False
+            continue
+        if section not in before:
+            # 原文件没有这个段：追加段是预期行为，不拦
+            continue
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            return False
+        target_keys = set(updates.get(section) or {})
+        for key in set(left) | set(right):
+            if key in target_keys:
+                continue
+            if left.get(key) != right.get(key):
+                return False
+    return True
 
 
 def discovered_header(discovered: Dict[str, Any]) -> str:
@@ -732,10 +825,16 @@ def _normalize_options(cfg: Dict[str, Any]) -> None:
     ipfix = cfg.get('ipfix')
     if not isinstance(ipfix, dict):
         cfg['ipfix'] = ipfix = {}
-    ipfix['enabled'] = _as_bool(ipfix.get('enabled'), True)
+    ipfix['enabled'] = _as_bool(ipfix.get('enabled'), False)
     ipfix['interface'] = str(ipfix.get('interface') or 'auto').strip() or 'auto'
     ipfix['backup_dns'] = _as_dns_list(ipfix.get('backup_dns'), DEFAULT_OPTIONS['ipfix']['backup_dns'])
     ipfix['wait_after_reset'] = _as_int(ipfix.get('wait_after_reset'), 6, 0)
+
+    wifi_cfg = cfg.get('wifi')
+    if not isinstance(wifi_cfg, dict):
+        cfg['wifi'] = wifi_cfg = {}
+    wifi_cfg['ssid'] = str(wifi_cfg.get('ssid') or '').strip()
+    wifi_cfg['auto_connect'] = _as_bool(wifi_cfg.get('auto_connect'), True)
 
 
 # --------------------------------------------------------------------------- #

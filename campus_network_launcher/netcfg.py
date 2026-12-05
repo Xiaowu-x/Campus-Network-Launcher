@@ -83,6 +83,29 @@ class AdapterState:
         return self.dhcp and not self.dns_static
 
 
+DNS_MODE_PUBLIC = 'public'
+DNS_MODE_CARRIER = 'carrier'
+
+
+def describe_dns(state: Optional[AdapterState], backup_dns: Sequence[str]) -> str:
+    """把网卡状态归纳成界面上的 DNS 档次。
+
+    Returns:
+        'public'（就是配置里的公共 DNS）、'carrier'（DHCP/运营商下发）、
+        ''（读不到、或手工设了别的 DNS —— 界面不选中任何一项）。
+    """
+
+    if state is None:
+        return ''
+    servers = tuple(state.dns or ())
+    wanted = tuple(backup_dns or ())
+    if wanted and servers == wanted:
+        return DNS_MODE_PUBLIC
+    if servers and not state.dns_static:
+        return DNS_MODE_CARRIER
+    return ''
+
+
 @dataclass
 class RepairResult:
     """一次修复动作的结果。"""
@@ -327,6 +350,34 @@ class IPv4Repair:
             detail = ('（netsh 返回 %s）' % self._format_codes(codes, failed)) if failed else ''
             return RepairResult(False, 'IP/DNS 没能改成自动获取%s' % detail)
         return RepairResult(True, '已把 %s 的 IP 与 DNS 改为自动获取' % adapter, changed=True)
+
+    def set_dns_automatic(self) -> RepairResult:
+        """只把 DNS 改成自动获取，**不动 IP 配置**（界面手动选「运营商DNS」用这个）。
+
+        网络修复里改 IP 是有意的（DHCP 重新下发），但用户只是切换 DNS 时
+        不该顺带把静态 IP 改掉。
+        """
+
+        if not IS_WINDOWS:
+            return RepairResult(False, '仅支持 Windows')
+        adapter, error = self.adapter_name()
+        if not adapter:
+            return RepairResult(False, error)
+
+        state = self.read_state(adapter)
+        if state is not None and not state.dns_static:
+            return RepairResult(True, '%s 的 DNS 已经是自动获取' % adapter)
+
+        steps = [('dns', 'netsh interface ipv4 set dnsservers name="$name" source=dhcp')]
+        ok, message, codes = self._execute_steps(adapter, steps)
+        if not ok:
+            return RepairResult(False, message)
+        failed = [key for key, value in codes.items() if value != 0]
+        if failed:
+            return RepairResult(False, 'netsh 返回异常（%s）' % self._format_codes(codes, failed))
+        if self._wait_for(adapter, lambda item: not item.dns_static) is None:
+            return RepairResult(False, 'DNS 没有改成自动获取（请检查网卡或管理员权限）')
+        return RepairResult(True, '已把 %s 的 DNS 改为自动获取' % adapter, changed=True)
 
     def apply_backup_dns(self) -> RepairResult:
         """把 DNS 设为配置里的地址（第一个为主 DNS，其余为备用）。"""

@@ -82,7 +82,7 @@ auto:
   service: '中国电信'
 
 ipfix:
-  enabled: true
+  enabled: false
   interface: auto
   backup_dns: [223.5.5.5, 1.1.1.1]
   wait_after_reset: 6

@@ -231,3 +231,276 @@ def test_net_repair_event_updates_last_message(config_factory, server):
     assert event is not None
     assert event.kind == 'net_repair'
     assert '自动获取' in controller.last_message
+
+
+def test_refresh_portal_writes_back_discovered_server(config_factory, server):
+    """「刷新认证地址」探测成功后写回 url.server / Referer / queryString。"""
+
+    from campus_network_launcher import config as config_module
+
+    server.state.online = False
+    cfg = make_config(config_factory, server)
+    cfg['url']['server'] = 'http://127.0.0.1:9'
+    cfg['login_data']['queryString'] = 'staleFromOldNetwork'
+    controller = AppController(cfg)
+
+    assert controller.refresh_portal_async() is True
+    wait_worker(controller)
+
+    assert 'portal_refresh_ok' in drain(controller)
+    assert controller.server == server.base_url
+    reloaded = config_module.load_config(cfg['_config_path'])
+    assert reloaded['url']['server'] == server.base_url
+    assert 'eportal' in reloaded['headers']['Referer'].lower()
+    # 旧网络的认证参数不能被保留（新地址有 query 就换成新的，没有就清空）
+    assert reloaded['login_data']['queryString'] != 'staleFromOldNetwork'
+
+
+def test_refresh_portal_reports_already_online(config_factory, server):
+    server.state.online = True
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+
+    assert controller.refresh_portal_async() is True
+    wait_worker(controller)
+
+    assert 'portal_refresh_fail' in drain(controller)
+
+
+def test_refresh_portal_restarts_watch_with_new_daemon(config_factory, server):
+    """守护运行中刷新认证地址：旧线程退出，新守护接管，仍能正常停止。"""
+
+    server.state.online = False
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+
+    assert controller.start_watch() is True
+    deadline = time.time() + 5
+    while not controller.watching and time.time() < deadline:
+        time.sleep(0.02)
+    old_daemon = controller.daemon
+
+    assert controller.refresh_portal_async() is True
+    wait_worker(controller)
+
+    assert 'portal_refresh_ok' in drain(controller)
+    assert controller.daemon is not old_daemon          # 换成了新 Daemon
+    assert controller.daemon.server == server.base_url
+    assert controller.watching is True                  # 刷新后守护自动恢复
+    assert controller.stop_watch() is True
+    deadline = time.time() + 10
+    while controller.watching and time.time() < deadline:
+        time.sleep(0.05)
+    assert controller.watching is False
+
+
+def test_refresh_portal_clears_stale_query_string(config_factory, server, monkeypatch):
+    """新地址没有查询串时，不能保留上一网络环境的 queryString。"""
+
+    from campus_network_launcher import config as config_module
+    from campus_network_launcher.portal import PortalDiscovery
+
+    server.state.online = False
+    cfg = make_config(config_factory, server)
+    cfg['login_data']['queryString'] = 'staleQuery%3D1'
+    controller = AppController(cfg)
+
+    bare_portal = server.base_url + '/eportal/index.jsp'
+    monkeypatch.setattr(PortalDiscovery, 'detect_location', lambda self: bare_portal)
+
+    assert controller.refresh_portal_async() is True
+    wait_worker(controller)
+
+    assert 'portal_refresh_ok' in drain(controller)
+    reloaded = config_module.load_config(cfg['_config_path'])
+    assert reloaded['login_data']['queryString'] == ''
+    assert reloaded['headers']['Referer'] == bare_portal
+
+
+def test_refresh_portal_does_not_write_when_portal_unreachable(config_factory, server, monkeypatch):
+    """探测到地址但打不开认证页时，不写配置（避免写入不可用的服务器）。"""
+
+    from campus_network_launcher.portal import PortalDiscovery
+
+    server.state.online = False
+    cfg = make_config(config_factory, server)
+    path = cfg['_config_path']
+    before = config_module_text = open(path, encoding='utf-8').read()
+    controller = AppController(cfg)
+    monkeypatch.setattr(
+        PortalDiscovery,
+        'detect_location',
+        lambda self: 'http://127.0.0.1:1/eportal/index.jsp?wlanuserip=1',
+    )
+
+    assert controller.refresh_portal_async() is True
+    wait_worker(controller)
+
+    assert 'portal_refresh_fail' in drain(controller)
+    assert open(path, encoding='utf-8').read() == before
+
+
+def test_wifi_ssid_persists_and_updates_daemon(config_factory, server):
+    """记住目标 Wi-Fi：写入 config.yml，并且当前 Daemon 立即生效。"""
+
+    from campus_network_launcher import config as config_module
+
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+
+    assert controller.wifi_ssid() == ''
+    message = controller.set_wifi_ssid('ZJGM-学生')
+
+    assert '已记住' in message
+    assert controller.wifi_ssid() == 'ZJGM-学生'
+    assert controller.daemon.wifi_ssid == 'ZJGM-学生'
+    assert config_module.load_config(cfg['_config_path'])['wifi']['ssid'] == 'ZJGM-学生'
+
+    message = controller.set_wifi_ssid('（任意网络）')
+    assert '任意网络' in message
+    assert controller.wifi_ssid() == ''
+    assert controller.daemon.wifi_ssid == ''
+
+
+def test_wifi_options_start_with_any_network(config_factory, server, monkeypatch):
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+    monkeypatch.setattr(
+        'campus_network_launcher.wifi.list_profiles',
+        lambda: ['ZJGM-学生', 'Xiaomi 17 Pro'],
+    )
+
+    options = controller.wifi_options()
+
+    assert options[0] == '（任意网络）'
+    assert 'ZJGM-学生' in options
+
+
+def test_bootstrap_skips_when_not_on_target_wifi(config_factory, server, monkeypatch):
+    """自动初始化不能绕过 Wi-Fi 门禁。"""
+
+    server.state.online = False
+    cfg = make_config(config_factory, server)
+    cfg['wifi']['ssid'] = 'ZJGM-学生'
+    controller = AppController(cfg)
+    monkeypatch.setattr('campus_network_launcher.daemon.wifi.probe_state', lambda *a, **k: __import__(
+        'campus_network_launcher.wifi', fromlist=['InterfaceState']
+    ).InterfaceState(ok=True, connected=True, ssid='其他网络', interface='WLAN'))
+
+    assert controller.bootstrap_first_run() is True
+    wait_worker(controller)
+
+    kinds = drain(controller)
+    assert 'bootstrap_fail' in kinds
+    assert server.state.login_calls == 0
+
+
+def test_refresh_portal_recovers_network_when_probe_fails(config_factory, server, monkeypatch):
+    """刷新不到认证地址时，开关开启就先改自动 DNS 再重试一次。"""
+
+    from campus_network_launcher.portal import PortalDiscovery
+
+    server.state.online = False
+    cfg = make_config(config_factory, server, 'ipfix:\n  enabled: true\n')
+    controller = AppController(cfg)
+    calls = {'n': 0}
+
+    def fake_detect(self):
+        calls['n'] += 1
+        return '' if calls['n'] == 1 else server.base_url + '/eportal/index.jsp?wlanuserip=1'
+
+    monkeypatch.setattr(PortalDiscovery, 'detect_location', fake_detect)
+    recovered = []
+
+    def fake_recover(reason: str) -> bool:
+        recovered.append(reason)
+        return True
+
+    monkeypatch.setattr(controller.daemon, 'recover_network', fake_recover)
+
+    assert controller.refresh_portal_async() is True
+    wait_worker(controller)
+
+    assert recovered, '应当触发网络恢复'
+    assert 'portal_refresh_ok' in drain(controller)
+
+
+def test_auto_setup_recovers_network_on_failure(config_factory, monkeypatch):
+    """获取认证参数失败时，开关开启就先改自动 DNS 再重试一次。"""
+
+    from campus_network_launcher.portal import PortalDiscovery
+    from tests.mock_portal import MockPortalServer
+
+    with MockPortalServer() as portal:
+        portal.state.online = False
+        cfg = make_config(config_factory, portal, 'ipfix:\n  enabled: true\n')
+        cfg['auto'].update(
+            enabled=True, user_id=portal.state.user_id, password=portal.state.password, service='中国电信'
+        )
+        controller = AppController(cfg)
+        real_setup = PortalDiscovery.setup_config
+        calls = {'n': 0}
+
+        def fake_setup(self, *args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('探测认证页失败')
+            return real_setup(self, *args, **kwargs)
+
+        monkeypatch.setattr(PortalDiscovery, 'setup_config', fake_setup)
+        monkeypatch.setattr(controller.daemon, 'recover_network', lambda reason: True)
+
+        assert controller.auto_setup() is True
+        wait_worker(controller)
+
+        assert 'auto_setup_ok' in drain(controller)
+
+
+def test_refresh_dns_mode_updates_cache(config_factory, server, monkeypatch):
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+    monkeypatch.setattr(controller.daemon, 'dns_mode', lambda: 'public')
+
+    assert controller.refresh_dns_mode_async() is True
+    wait_worker(controller)
+
+    assert controller.dns_mode == 'public'
+    assert 'dns_mode' in drain(controller)
+
+
+def test_force_dns_async_calls_daemon(config_factory, server, monkeypatch):
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+    calls = []
+    monkeypatch.setattr(controller.daemon, 'force_dns_mode', lambda mode: calls.append(mode) or (True, '已切换'))
+    monkeypatch.setattr(controller.daemon, 'dns_mode', lambda: 'carrier')
+
+    assert controller.force_dns_async('carrier') is True
+    wait_worker(controller)
+
+    assert calls == ['carrier']
+    assert 'dns_force' in drain(controller)
+    assert controller.dns_mode == 'carrier'
+
+
+def test_dns_poll_skips_while_switching(config_factory, server):
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+    controller.dns_switching = True
+
+    assert controller.refresh_dns_mode_async() is False
+
+
+def test_dns_poll_does_not_emit_when_unchanged(config_factory, server, monkeypatch):
+    cfg = make_config(config_factory, server)
+    controller = AppController(cfg)
+    controller.dns_mode = 'public'
+    monkeypatch.setattr(controller.daemon, 'dns_mode', lambda: 'public')
+
+    assert controller.refresh_dns_mode_async() is True
+    deadline = time.time() + 5
+    while controller._dns_polling and time.time() < deadline:
+        time.sleep(0.02)
+
+    assert controller.poll_event() is None      # 没变化就不发事件、不刷日志
+    assert controller.dns_mode == 'public'

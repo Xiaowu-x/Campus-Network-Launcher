@@ -213,7 +213,7 @@ def test_controller_auto_setup_writes_config(portal, tmp_path):
     assert loaded['login_data']['service'] == discovered_service()
     assert 'auto_setup_ok' in drain(controller)
     # 原文件已被备份
-    backups = list(tmp_path.glob('config.yml.bak-*'))
+    backups = list((tmp_path / 'backups').glob('config.yml.bak-*'))
     assert backups, '应当生成备份文件'
 
 

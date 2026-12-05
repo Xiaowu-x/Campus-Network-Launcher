@@ -19,6 +19,7 @@ from typing import Optional
 from .. import __version__, winutil
 from ..notify import icon_path
 from .controller import (
+    WIFI_ANY_LABEL,
     UI_LOGIN,
     UI_LOGOUT,
     UI_QUIT,
@@ -53,6 +54,8 @@ EVENT_TAGS = {
     'service_suspected': 'warn',
     'login_ok': 'ok',
     'logout_ok': 'ok',
+    'portal_refresh_ok': 'ok',
+    'portal_refresh_fail': 'warn',
     'login_fail': 'error',
     'logout_fail': 'error',
     'error': 'error',
@@ -161,6 +164,23 @@ class AppWindow:
         self.last_label = ttk.Label(card, text='最近事件：就绪', style='Info.TLabel', foreground='#555555')
         self.last_label.grid(row=1, column=1, sticky='w', pady=(2, 0))
 
+        # 右上角：只在指定 Wi-Fi 上自动登录（选完记住，连上该网络后自动认证）
+        selector = ttk.Frame(card)
+        selector.grid(row=0, column=2, rowspan=2, sticky='ne', padx=(8, 0))
+        ttk.Label(selector, text='自动登录网络：', style='Key.TLabel').pack(side='left')
+        self.wifi_var = tk.StringVar(value=self.controller.wifi_ssid() or WIFI_ANY_LABEL)
+        self.wifi_combo = ttk.Combobox(
+            selector,
+            textvariable=self.wifi_var,
+            width=18,
+            state='readonly',
+            values=self.controller.wifi_options(),
+            font=(FONT_FAMILY, 9),
+        )
+        self.wifi_combo.pack(side='left')
+        self.wifi_combo.configure(postcommand=self._refresh_wifi_options)
+        self.wifi_combo.bind('<<ComboboxSelected>>', lambda _event: self._on_wifi_selected())
+
     def _build_info_panel(self) -> None:
         panel = ttk.Frame(self.root, padding=(16, 0, 16, 6))
         panel.grid(row=1, column=0, sticky='ew')
@@ -172,12 +192,23 @@ class AppWindow:
         self.service_var = tk.StringVar(value=self.controller.current_service() or '(默认)')
         self.probe_var = tk.StringVar(value=summarize_probes(self.controller.daemon.probes))
 
+        # 认证服务器：右侧「刷新」重新探测认证地址（初次运行拿不到地址时用）
+        ttk.Label(panel, text='认证服务器：', style='Key.TLabel').grid(row=0, column=0, sticky='nw', pady=1)
+        server_row = ttk.Frame(panel)
+        server_row.grid(row=0, column=1, sticky='ew', pady=1)
+        ttk.Label(server_row, textvariable=self.server_var, style='Info.TLabel', wraplength=420, justify='left').pack(
+            side='left'
+        )
+        self.portal_refresh_btn = ttk.Button(
+            server_row, text='刷新', width=6, command=self._on_refresh_portal
+        )
+        self.portal_refresh_btn.pack(side='left', padx=(8, 0))
+
         rows = [
-            ('认证服务器', self.server_var),
             ('账号', self.user_var),
             ('运行状态', self.watch_var),
         ]
-        for index, (label, var) in enumerate(rows):
+        for index, (label, var) in enumerate(rows, start=1):
             ttk.Label(panel, text=label + '：', style='Key.TLabel').grid(row=index, column=0, sticky='nw', pady=1)
             ttk.Label(panel, textvariable=var, style='Info.TLabel', wraplength=520, justify='left').grid(
                 row=index, column=1, sticky='w', pady=1
@@ -255,7 +286,26 @@ class AppWindow:
             variable=self.netfix_var,
             command=self._on_toggle_net_repair,
         )
-        self.netfix_check.grid(row=1, column=3, sticky='w', padx=(0, 8), pady=3)
+        self.netfix_check.grid(row=1, column=3, sticky='w', padx=(0, 12), pady=3)
+
+        # 实时显示当前实际用的是哪种 DNS；点击可手动强制切换（短暂压住自动判断）
+        self.dns_mode_var = tk.StringVar(value=self.controller.dns_mode or '')
+        self.dns_public_radio = ttk.Radiobutton(
+            panel,
+            text='公共DNS',
+            value='public',
+            variable=self.dns_mode_var,
+            command=lambda: self._on_dns_mode_selected('public'),
+        )
+        self.dns_public_radio.grid(row=1, column=4, sticky='w', padx=(0, 4), pady=3)
+        self.dns_carrier_radio = ttk.Radiobutton(
+            panel,
+            text='运营商DNS',
+            value='carrier',
+            variable=self.dns_mode_var,
+            command=lambda: self._on_dns_mode_selected('carrier'),
+        )
+        self.dns_carrier_radio.grid(row=1, column=5, sticky='w', padx=(0, 8), pady=3)
 
         ttk.Button(panel, text='打开日志', width=12, command=self._on_open_log).grid(
             row=2, column=0, padx=(0, 8), pady=3
@@ -370,9 +420,21 @@ class AppWindow:
             tag = 'ok' if event.data.get('online') else 'warn'
         elif event.kind == 'net_repair':
             tag = 'ok' if event.data.get('ok') else 'warn'
+        elif event.kind == 'wifi':
+            if event.data.get('degraded'):
+                tag = 'warn'
+            else:
+                tag = 'ok' if event.data.get('ok') else 'info'
+        elif event.kind == 'dns_force':
+            tag = 'ok' if event.data.get('ok') else 'warn'
+        elif event.kind == 'dns_mode':
+            tag = 'info'
         else:
             tag = EVENT_TAGS.get(event.kind, 'info')
 
+        if event.kind == 'dns_mode':
+            # 档次变化由 _refresh_dynamic 同步到单选，这里不写日志（否则每 2 秒一条）
+            return
         if event.kind == 'keepalive':
             # 保活探测比较频繁，不写入日志区，避免刷屏
             return
@@ -411,6 +473,10 @@ class AppWindow:
         self.dot.itemconfigure(self.dot_item, fill=status_hex(controller.online))
         self.last_label.configure(text='最近事件：%s' % controller.last_message)
 
+        expected_ssid = controller.wifi_ssid() or WIFI_ANY_LABEL
+        if self.wifi_var.get() != expected_ssid:
+            self.wifi_var.set(expected_ssid)
+
         if controller.watching:
             self.watch_var.set('守护模式：运行中（已持续 %s）' % controller.watch_uptime)
         else:
@@ -422,8 +488,18 @@ class AppWindow:
         self.login_btn.configure(state=button_state)
         self.logout_btn.configure(state=button_state)
         self.refresh_btn.configure(state=button_state)
+        self.portal_refresh_btn.configure(state=button_state)
 
         now = time.time()
+        # 每 2 秒后台读一次实际 DNS（不阻塞界面），保证两个单选跟着后台切换实时变
+        if now - getattr(self, '_last_dns_sync', 0.0) >= 2.0 and not controller.busy:
+            self._last_dns_sync = now
+            controller.refresh_dns_mode_async()
+        if not controller.dns_switching:
+            expected_mode = controller.dns_mode or ''
+            if self.dns_mode_var.get() != expected_mode:
+                self.dns_mode_var.set(expected_mode)
+
         if self.tray is not None and self.tray.available and now - self._last_tray_update >= TRAY_REFRESH_SECONDS:
             self._last_tray_update = now
             self.tray.update(online=controller.online, watching=controller.watching)
@@ -579,6 +655,30 @@ class AppWindow:
         if not self.controller.refresh_status():
             self._append_log('已有任务在执行，请稍候…', 'warn')
 
+    def _on_refresh_portal(self) -> None:
+        """重新探测校园网认证地址（初次运行拿不到地址、或换网络后地址变了）。"""
+
+        if not self.controller.refresh_portal_async():
+            self._append_log('已有任务在执行，请稍后再刷新认证地址', 'warn')
+            return
+        self._append_log('正在探测认证地址…')
+
+    def _refresh_wifi_options(self) -> None:
+        """展开下拉框前重新读一次已保存的 Wi-Fi（系统里新保存的网络也能选到）。"""
+
+        try:
+            self.wifi_combo['values'] = self.controller.wifi_options()
+        except Exception as exc:  # pragma: no cover - 环境异常
+            self.log.debug('刷新 Wi-Fi 列表失败：%s', exc)
+
+    def _on_wifi_selected(self) -> None:
+        """记住用户选的目标 Wi-Fi（立即生效，无需重启）。"""
+
+        message = self.controller.set_wifi_ssid(self.wifi_var.get())
+        self._append_log(message, 'warn' if '失败' in message else 'ok')
+        self.wifi_var.set(self.controller.wifi_ssid() or WIFI_ANY_LABEL)
+        self.wifi_combo['values'] = self.controller.wifi_options()
+
     def _on_apply_service(self) -> None:
         """把界面上选中的服务商写入配置并立即重试。"""
 
@@ -631,6 +731,15 @@ class AppWindow:
             self.root.configure(cursor='')
         self._append_log(message.replace('\n', ' '), 'ok' if want else 'info')
         self.autostart_var.set(self.controller.autostart_enabled())
+
+    def _on_dns_mode_selected(self, mode: str) -> None:
+        """手动强制把 DNS 切成公共 DNS 或运营商 DNS（之后 5 分钟内自动修复不插手）。"""
+
+        label = '公共 DNS' if mode == 'public' else '运营商 DNS（自动获取）'
+        if not self.controller.force_dns_async(mode):
+            self._append_log('已有任务在执行，请稍后再切换 DNS', 'warn')
+            return
+        self._append_log('正在切换为%s…（切换后 5 分钟内自动修复不会改动 DNS）' % label)
 
     def _on_toggle_net_repair(self) -> None:
         """DNS 自动修复：勾选后登录失败时把 IP/DNS 改为自动获取，认证成功再写回公共 DNS。"""

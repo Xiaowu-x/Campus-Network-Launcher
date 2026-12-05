@@ -18,10 +18,13 @@
 
 from __future__ import annotations
 
+import html
 import http.cookiejar
 import json
 import logging
 import re
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +43,34 @@ PAGE_INFO_PATH = '/eportal/InterFace.do?method=pageInfo'
 USER_AGENT = network.USER_AGENT
 DEFAULT_MAC = '111111111'
 MAX_BODY_BYTES = 512 * 1024
+
+# 初次运行（还不知道认证服务器）时用来"撞"出认证页的候选地址。
+# 除了两个连通性检测域名，还放国内可达的普通站点：部分网关对专用探测域名直接 reset，
+# 但一定会劫持用户自己访问的普通网站，命中率更高。
+DISCOVERY_CANDIDATES: List[str] = [
+    'http://connect.rom.miui.com/generate_204',
+    'http://www.msftconnecttest.com/connecttest.txt',
+    'http://captive.apple.com/hotspot-detect.html',
+    'http://detectportal.firefox.com/success.txt',
+    'http://www.bilibili.com/',
+    'http://www.baidu.com/',
+]
+
+# 认证页的典型特征（用于区分"被劫持到认证页"与"正常网页"）
+PORTAL_HINTS = ('eportal', 'portal', 'wlanuserip', 'login.jsp', '认证', '上网', '口令')
+# 认证页地址里会带上的参数（锐捷门户）
+PORTAL_PARAM_KEYS = (
+    'wlanuserip',
+    'wlanacname',
+    'mac',
+    'nasid',
+    'ssid',
+    'nasip',
+    'vid',
+    'port',
+    'nasportid',
+    't',
+)
 
 
 class AutoLoginError(Exception):
@@ -207,6 +238,33 @@ class PortalInfo:
     def mac(self) -> str:
         return self.params.get('mac') or DEFAULT_MAC
 
+    def with_extra_params(self, extra: Dict[str, str]) -> 'PortalInfo':
+        """合并认证页 HTML 里解析出的参数（URL 上已有的非空值优先）。
+
+        URL 上没有查询串时，用 HTML 补到的参数拼出查询串，
+        否则 pageInfo / 登录提交的 queryString 仍是空的。
+        """
+
+        url_params = {
+            key: (values[0] if values else '')
+            for key, values in urllib.parse.parse_qs(self.query_string, keep_blank_values=True).items()
+        }
+        merged = dict(extra)
+        merged.update(url_params)
+        query_string = self.query_string
+        encoded_query = self.encoded_query
+        # URL 上已经有全部参数时保持原查询串不动；有 HTML 补入的参数才重建
+        if any(key not in url_params for key in merged):
+            query_string = urllib.parse.urlencode(merged)
+            encoded_query = urllib.parse.quote(query_string, safe='')
+        return PortalInfo(
+            portal_url=self.portal_url,
+            server=self.server,
+            query_string=query_string,
+            encoded_query=encoded_query,
+            params=merged,
+        )
+
     @property
     def login_url(self) -> str:
         return self.server + LOGIN_PATH
@@ -219,15 +277,35 @@ class PortalInfo:
 class PortalDiscovery:
     """负责"从探测请求一路走到可登录状态"。"""
 
-    def __init__(self, *, probes: Optional[List[Any]] = None, timeout: float = 5.0, logger: Optional[logging.Logger] = None) -> None:
+    def __init__(
+        self,
+        *,
+        probes: Optional[List[Any]] = None,
+        timeout: float = 5.0,
+        logger: Optional[logging.Logger] = None,
+        candidates: Optional[List[str]] = None,
+    ) -> None:
         self.probes = list(probes or network.DEFAULT_PROBES)
+        self._candidate_specs = (
+            [(url, network.ProbeSpec.from_value(url)) for url in candidates]
+            if candidates
+            else self._build_candidates(self.probes)
+        )
+        self.candidates = [url for url, _spec in self._candidate_specs]
         self.timeout = float(timeout)
+        # 逐个撞候选地址时限制单次与总耗时：候选里含公网站点，不宜拖太久
+        self.candidate_timeout = min(max(self.timeout, 1.0), 4.0)
+        self.discovery_budget = max(self.timeout * 4, 8.0)
         self.log = logger or log
         self._jar = http.cookiejar.CookieJar()
         cookie_processor = urllib.request.HTTPCookieProcessor(self._jar)
         self._opener = urllib.request.build_opener(cookie_processor)
         # 探测重定向时必须禁用自动跳转，否则读不到网关给出的 Location
         self._probe_opener = urllib.request.build_opener(_NoRedirect, cookie_processor)
+        # 校园门户常用自签证书；校验失败时用这个兜底连一次（只对本机校园网门户）
+        self._insecure_opener = urllib.request.build_opener(
+            cookie_processor, urllib.request.HTTPSHandler(context=ssl._create_unverified_context())
+        )
         # 最近一次 pageInfo 返回的服务商列表（供失败重试弹窗使用）
         self.last_services: List[str] = []
 
@@ -252,54 +330,221 @@ class PortalDiscovery:
         return body.decode('utf-8', 'replace')
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _build_candidates(probes: List[Any]) -> List[Tuple[str, network.ProbeSpec]]:
+        """配置里的探测地址优先，再用内置候选补齐（按 URL 去重保序）。
+
+        返回 ``(url, spec)`` 列表：spec 保留 contains / expect_status，
+        用来判断“这个候选是不是真的通了”，避免把错误页当成已联网。
+        """
+
+        specs: List[Tuple[str, network.ProbeSpec]] = []
+        seen = set()
+        for probe in probes:
+            spec = network.ProbeSpec.from_value(probe)
+            if spec.url and spec.url not in seen:
+                seen.add(spec.url)
+                specs.append((spec.url, spec))
+        for url in DISCOVERY_CANDIDATES:
+            if url not in seen:
+                seen.add(url)
+                specs.append((url, network.ProbeSpec.from_value(url)))
+        return specs
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _is_http_url(url: str) -> bool:
+        split = urllib.parse.urlsplit(url)
+        return split.scheme.lower() in ('http', 'https') and bool(split.netloc)
+
+    @staticmethod
+    def looks_like_portal(text: str) -> bool:
+        """判断响应正文是否像被劫持后的认证页。
+
+        强特征命中任一即可；弱词（portal/认证/上网/口令）要命中两个，
+        避免把新闻、帮助页当成认证页。
+        """
+
+        if not text:
+            return False
+        lowered = text.lower()
+        strong = ('eportal', 'wlanuserip', 'interfacedo', 'login.jsp', 'method=pageinfo')
+        if any(hint in lowered for hint in strong):
+            return True
+        hits = sum(1 for hint in ('portal', '认证', '上网', '口令') if hint in lowered)
+        return hits >= 2
+
+    @staticmethod
+    def extract_portal_url(text: str, base_url: str) -> str:
+        """从响应正文里提取认证页地址（绝对 URL / meta refresh / JS 跳转 / iframe）。"""
+
+        if not text:
+            return ''
+        text = html.unescape(text)
+        for candidate in re.findall(r'(https?://[^\s\x22\x27<>]+)', text, re.I):
+            if any(hint in candidate.lower() for hint in ('eportal', 'portal', 'wlanuserip', 'login.jsp')):
+                return candidate
+
+        jumps = [
+            r'location\.(?:href|replace)\s*[=(]\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]',
+            r'location\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]',
+            r'http-equiv=[\x22\x27]?refresh[\x22\x27]?[^>]*content=[\x22\x27][^\x22\x27]*url=([^\x22\x27>]+)',
+            r'<iframe[^>]+src=[\x22\x27]([^\x22\x27]+)[\x22\x27]',
+        ]
+        for pattern in jumps:
+            match = re.search(pattern, text, re.I)
+            if not match:
+                continue
+            target = urllib.parse.urljoin(base_url, match.group(1).strip())
+            if not PortalDiscovery._is_http_url(target):
+                continue
+            if urllib.parse.urlsplit(target).hostname != urllib.parse.urlsplit(base_url).hostname:
+                return target
+            if any(hint in target.lower() for hint in ('eportal', 'portal', 'wlanuserip', 'login')):
+                return target
+        return ''
+
+    @staticmethod
+    def parse_portal_params(html: str) -> Dict[str, str]:
+        """从认证页 HTML 里解析 wlanuserip / mac / nasid 等参数。"""
+
+        params: Dict[str, str] = {}
+        if not html:
+            return params
+        for key in PORTAL_PARAM_KEYS:
+            patterns = (
+                r'[?&]' + key + r'=([0-9A-Za-z%._-]+)',
+                r'[\x22\x27]' + key + r'[\x22\x27]\s*[:=]\s*[\x22\x27]([^\x22\x27]*)[\x22\x27]',
+                r'name=[\x22\x27]' + key + r'[\x22\x27][^>]*value=[\x22\x27]([^\x22\x27]*)[\x22\x27]',
+                r'\b' + key + r'\s*[:=]\s*[\x22\x27]([^\x22\x27]*)[\x22\x27]',
+            )
+            for pattern in patterns:
+                match = re.search(pattern, html, re.I)
+                if match and match.group(1):
+                    params[key] = urllib.parse.unquote(match.group(1))
+                    break
+        return params
+
+    # ------------------------------------------------------------------ #
+    def _probe_once(self, url: str, timeout: float) -> Tuple[int, Optional[str], bytes]:
+        """不跟随重定向地请求一次，返回 (状态码, Location, 正文)。"""
+
+        request = urllib.request.Request(url, headers=self._base_headers())
+        try:
+            with self._probe_opener.open(request, timeout=timeout) as response:
+                status = getattr(response, 'status', None) or response.getcode()
+                return int(status), response.headers.get('Location'), response.read(8192)
+        except urllib.error.HTTPError as exc:
+            location = exc.headers.get('Location') if exc.headers else None
+            try:
+                body = exc.read(8192)
+            except Exception:  # pragma: no cover
+                body = b''
+            try:
+                exc.close()
+            except Exception:  # pragma: no cover
+                pass
+            return int(exc.code), location, body
+
+    def _follow_redirects(self, url: str, timeout: float = 0.0) -> str:
+        """允许重定向地请求一次，返回最终落点地址（拿不到返回空串）。"""
+
+        try:
+            request = urllib.request.Request(url, headers=self._base_headers())
+            with self._opener.open(request, timeout=timeout or self.timeout) as response:
+                return response.geturl() or ''
+        except Exception as exc:  # pragma: no cover - 网络异常
+            self.log.debug('跟随重定向失败（%s）：%s', url, exc)
+            return ''
+
+    @staticmethod
+    def _probe_ok(spec: network.ProbeSpec, status: int, text: str) -> bool:
+        """按探测规则判断这次响应是否说明“确实通了”（而不是错误页）。"""
+
+        if spec.expect_status and status not in spec.expect_status:
+            return False
+        if spec.expects_204 and status != 204:
+            return False
+        if not (200 <= status <= 208 or status == 226):
+            return False
+        if spec.contains:
+            return spec.contains in text
+        return True
+
     def detect_location(self) -> Optional[str]:
-        """请求探测地址，返回认证页 URL；已经在线时返回 None。"""
+        """请求候选探测地址，返回认证页 URL；已经在线返回 None；探测失败返回空串。
+
+        依次尝试：
+
+        1. 响应带 ``Location`` 且是 http(s) → 就是认证页（最常见）；
+        2. 返回 2xx 且页面像认证页 → 先提取地址，提不到就跟随重定向取最终落点，
+           两者都不成时继续试其它候选（不因第一个候选放弃）；
+        3. 返回 204 / 按探测规则确实连通 → 已放行（已联网）；
+        4. 403/404/5xx 等不确定响应一律继续下一个候选，不当成“已联网”。
+        """
 
         last_error = ''
-        for probe in self.probes:
-            url = str(probe.get('url')) if isinstance(probe, dict) else str(probe)
-            request = urllib.request.Request(url, headers=self._base_headers())
-            location: Optional[str] = None
-            status = 0
-            body = b''
+        saw_portal = False
+        deadline = time.monotonic() + self.discovery_budget
+        for url, spec in self._candidate_specs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.log.debug('探测耗时超过预算（%.0fs），停止尝试剩余候选', self.discovery_budget)
+                break
+            timeout = min(self.candidate_timeout, max(remaining, 0.5))
             try:
-                with self._probe_opener.open(request, timeout=self.timeout) as response:
-                    status = getattr(response, 'status', None) or response.getcode()
-                    location = response.headers.get('Location')
-                    body = response.read(8192)
-            except urllib.error.HTTPError as exc:
-                status = exc.code
-                location = exc.headers.get('Location') if exc.headers else None
-                try:
-                    body = exc.read(8192)
-                except Exception:  # pragma: no cover
-                    body = b''
-                try:
-                    exc.close()
-                except Exception:  # pragma: no cover
-                    pass
+                status, location, body = self._probe_once(url, timeout)
             except Exception as exc:
                 last_error = '%s: %s' % (type(exc).__name__, exc)
                 self.log.debug('探测 %s 失败：%s', url, last_error)
                 continue
 
             if location:
-                # 相对地址要基于探测地址补全
-                return urllib.parse.urljoin(url, location)
+                target = urllib.parse.urljoin(url, location)
+                if self._is_http_url(target):
+                    return target
+                self.log.debug('忽略非 http(s) 的跳转地址：%s', location)
+                continue
 
-            # 少数网关不用 302，而是在 200 的页面里用 JS 跳转到认证页
-            if status and body:
-                text = self._decode(body)
-                match = re.search(r'(https?://[^"\'\s<>]*?/eportal/[^"\'\s<>]*(?:wlanuserip|queryString)[^"\'\s<>]*)', text, re.I)
-                if match:
-                    self.log.debug('从响应正文中提取到认证页地址')
-                    return match.group(1)
-
-            if status == 204 or 200 <= status <= 208:
-                # 已放行：说明当前已联网，无需认证
+            if status == 204:
                 return None
 
-        if last_error:
+            text = self._decode(body) if body else ''
+
+            if 300 <= status < 400:
+                self.log.debug('探测 %s 返回 %s 但没有 Location', url, status)
+                continue
+
+            if not 200 <= status <= 299:
+                self.log.debug('探测 %s 返回未预期状态 %s，继续下一个候选', url, status)
+                continue
+
+            portal = self.extract_portal_url(text, url)
+            if portal:
+                self.log.info('从探测页面提取到认证页地址：%s', portal)
+                return portal
+
+            if self.looks_like_portal(text):
+                saw_portal = True
+                final = self._follow_redirects(url, timeout)
+                if final and final != url and self._is_http_url(final):
+                    self.log.info('跟随重定向得到认证页地址：%s', final)
+                    return final
+                self.log.debug('候选 %s 像认证页但没提取到地址，继续尝试其它候选', url)
+                continue
+
+            if not text.strip():
+                self.log.debug('探测 %s 返回空内容，换下一个候选', url)
+                continue
+
+            if self._probe_ok(spec, status, text):
+                return None
+
+            self.log.debug('探测 %s 的响应无法确认已联网，换下一个候选', url)
+
+        if saw_portal:
+            self.log.info('探测到认证页内容，但没能提取出可用的认证页地址')
+        elif last_error:
             self.log.debug('所有探测地址都失败：%s', last_error)
         return ''
 
@@ -321,16 +566,37 @@ class PortalDiscovery:
         )
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _is_cert_error(exc: BaseException) -> bool:
+        """判断异常是不是证书/握手问题（按异常类型判断）。"""
+
+        reason = getattr(exc, 'reason', exc)
+        return isinstance(reason, ssl.SSLError) or isinstance(exc, ssl.SSLError)
+
     def open_portal(self, info: PortalInfo) -> str:
-        """打开认证页（顺带建立 JSESSIONID 会话），返回页面 HTML。"""
+        """打开认证页（顺带建立 JSESSIONID 会话），返回页面 HTML。
+
+        校园门户普遍用自签证书：证书校验失败时用不校验的连接重试一次（仅本校认证页），
+        并记一条警告。
+        """
 
         request = urllib.request.Request(info.portal_url, headers=self._base_headers(info.server + '/'))
-        with self._opener.open(request, timeout=self.timeout) as response:
-            body = response.read(MAX_BODY_BYTES)
-            content_type = response.headers.get('Content-Type', '')
-        html = self._decode(body, content_type)
-        self.log.debug('认证页已打开（%d 字符，%d 个 cookie）', len(html), len(self._jar))
-        return html
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                body = response.read(MAX_BODY_BYTES)
+                content_type = response.headers.get('Content-Type', '')
+        except Exception as exc:
+            if not self._is_cert_error(exc):
+                raise
+            self.log.warning('认证页证书校验失败，改用不校验证书的方式重试：%s', exc)
+            with self._insecure_opener.open(request, timeout=self.timeout) as response:
+                body = response.read(MAX_BODY_BYTES)
+                content_type = response.headers.get('Content-Type', '')
+            # 后续 pageInfo / 登录也走同一套连接，否则仍会因证书失败
+            self._opener = self._insecure_opener
+        page = self._decode(body, content_type)
+        self.log.debug('认证页已打开（%d 字符，%d 个 cookie）', len(page), len(self._jar))
+        return page
 
     def page_info(self, info: PortalInfo) -> Dict[str, Any]:
         """调用 pageInfo 接口，获取公钥等认证参数。"""
@@ -375,8 +641,12 @@ class PortalDiscovery:
         if not location:
             raise AutoLoginError('未能从网关获取认证页地址（可能不在校园网内）')
         info = self.build_info(location)
-        html = self.open_portal(info)
-        return info, html
+        page = self.open_portal(info)
+        extra = self.parse_portal_params(page)
+        if extra:
+            self.log.debug('从认证页补全参数：%s', '、'.join(sorted(extra)))
+            info = info.with_extra_params(extra)
+        return info, page
 
     def login(
         self,
@@ -579,7 +849,10 @@ def fetch_service_options(
             if not location:
                 return [], '当前已在线，且配置里没有保存认证页地址，请先断开校园网后刷新'
         if not location:
-            return [], '未能从网关获取认证页地址（可能不在校园网内）'
+            # 网关没给出地址（可能已在线、或探测域名被拦）：用配置里保存的认证页地址
+            location = _portal_url_from_config(cfg)
+            if not location:
+                return [], '未能从网关获取认证页地址（可能不在校园网内）'
         info = discovery.build_info(location)
         discovery.open_portal(info)
         page = discovery.page_info(info)

@@ -159,3 +159,83 @@ def test_net_repair_checkbox_checked_by_default(config_factory):
         assert bool(window.netfix_var.get()) is True
     finally:
         window.quit()
+
+
+def test_portal_refresh_button_next_to_server(config_factory, monkeypatch):
+    from campus_network_launcher.gui.app import AppWindow
+    from campus_network_launcher.gui.controller import AppController
+
+    cfg = config_factory(extra='notify:\n  toast: false\n')
+    controller = AppController(cfg)
+    window = AppWindow(controller, start_watching=False, start_hidden=True)
+    called = {}
+
+    def fake_refresh() -> bool:
+        called['ok'] = True
+        return True
+
+    try:
+        # 「认证服务器」一行右边有「刷新」按钮
+        assert window.portal_refresh_btn.cget('text') == '刷新'
+        monkeypatch.setattr(controller, 'refresh_portal_async', fake_refresh)
+        window._on_refresh_portal()
+        assert called.get('ok') is True
+        assert '正在探测认证地址' in window.log_text.get('1.0', 'end')
+    finally:
+        window.quit()
+
+
+def test_wifi_selector_present_and_persists(config_factory, monkeypatch):
+    from campus_network_launcher.gui.app import AppWindow
+    from campus_network_launcher.gui.controller import AppController
+
+    cfg = config_factory(extra='notify:\n  toast: false\n')
+    controller = AppController(cfg)
+    monkeypatch.setattr(
+        'campus_network_launcher.wifi.list_profiles', lambda: ['ZJGM-学生']
+    )
+    window = AppWindow(controller, start_watching=False, start_hidden=True)
+    saved = {}
+
+    def fake_set(ssid: str) -> str:
+        saved['ssid'] = ssid
+        return '已记住「%s」：电脑连上这个 Wi-Fi 时自动登录' % ssid
+
+    try:
+        assert str(window.wifi_combo.cget('state')) == 'readonly'
+        assert 'ZJGM-学生' in window.wifi_combo['values']
+        monkeypatch.setattr(controller, 'set_wifi_ssid', fake_set)
+        window.wifi_var.set('ZJGM-学生')
+        window._on_wifi_selected()
+        assert saved.get('ssid') == 'ZJGM-学生'
+        assert '已记住' in window.log_text.get('1.0', 'end')
+    finally:
+        window.quit()
+
+
+def test_dns_mode_radios_next_to_net_repair(config_factory, monkeypatch):
+    from campus_network_launcher.gui.app import AppWindow
+    from campus_network_launcher.gui.controller import AppController
+
+    cfg = config_factory(extra='notify:\n  toast: false\n')
+    controller = AppController(cfg)
+    window = AppWindow(controller, start_watching=False, start_hidden=True)
+    forced = []
+
+    def fake_force(mode: str) -> bool:
+        forced.append(mode)
+        return True
+
+    try:
+        assert window.dns_public_radio.cget('text') == '公共DNS'
+        assert window.dns_carrier_radio.cget('text') == '运营商DNS'
+        # 与「DNS自动修复」同一行、在其右侧
+        assert window.dns_public_radio.winfo_rooty() == window.netfix_check.winfo_rooty()
+        assert window.dns_public_radio.winfo_rootx() > window.netfix_check.winfo_rootx()
+
+        monkeypatch.setattr(controller, 'force_dns_async', fake_force)
+        window.dns_mode_var.set('public')
+        window.dns_public_radio.invoke()
+        assert forced == ['public']
+    finally:
+        window.quit()

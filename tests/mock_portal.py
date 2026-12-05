@@ -32,6 +32,9 @@ class MockPortalState:
         self.password_encrypt = True
         self.services: Dict[str, Any] = dict(DEFAULT_SERVICES)
         self.anonymous_page = False
+        # 网关未认证时的返回方式：redirect（302+Location）/ html_refresh（meta 跳转）/
+        # html_js（JS 跳转）/ html_only（只有认证页内容、不给地址）/ pass_through（已放行）
+        self.portal_mode = 'redirect'
         self.expect_password: Optional[str] = None
         self.login_calls = 0
         self.page_info_calls = 0
@@ -84,6 +87,24 @@ class MockPortalHandler(BaseHTTPRequestHandler):
         if path.rstrip('/').endswith('generate_204'):
             if self.state.online:
                 self._send(204)
+            elif self.state.portal_mode == 'redirect':
+                self._send(302, b'', Location=self.state.portal_url(self.server.base_url))  # type: ignore[attr-defined]
+            elif self.state.portal_mode == 'html_refresh':
+                portal_url = self.state.portal_url(self.server.base_url)  # type: ignore[attr-defined]
+                html = '<html><head><meta http-equiv="refresh" content="0;url=%s"></head></html>' % portal_url
+                self._send(200, html.encode('utf-8'))
+            elif self.state.portal_mode == 'html_js':
+                portal_url = self.state.portal_url(self.server.base_url)  # type: ignore[attr-defined]
+                html = "<html><body><script>location.href='%s'</script></body></html>" % portal_url
+                self._send(200, html.encode('utf-8'))
+            elif self.state.portal_mode == 'html_only':
+                html = '<html><body><h1>校园网认证</h1><p>请登录后上网</p></body></html>'
+                self._send(200, html.encode('utf-8'))
+            else:  # pass_through：网关放行，返回正常网页
+                self._send(200, b'Microsoft Connect Test')
+        elif path.startswith('/connecttest.txt'):
+            if self.state.portal_mode == 'pass_through' or self.state.online:
+                self._send(200, b'Microsoft Connect Test')
             else:
                 self._send(302, b'', Location=self.state.portal_url(self.server.base_url))  # type: ignore[attr-defined]
         elif path.startswith('/eportal/index.jsp') or path == '/eportal/':

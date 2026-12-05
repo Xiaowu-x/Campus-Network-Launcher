@@ -43,6 +43,9 @@ from ..notify import Notifier
 
 log = logging.getLogger(__name__)
 
+# 下拉框里表示“不限制网络”的那一项
+WIFI_ANY_LABEL = '（任意网络）'
+
 # 界面请求（由托盘或其它线程发起，主线程执行）
 UI_SHOW = 'show'
 UI_QUIT = 'quit'
@@ -85,6 +88,11 @@ class AppController:
         self.online_detail = ''
         self.last_message = '就绪'
         self.failures = 0
+        # 界面「公共DNS / 运营商DNS」单选展示的当前档次（'public' / 'carrier' / ''）
+        self.dns_mode = ''
+        # 手动切换进行中：界面先不要用旧缓存把单选顶回去
+        self.dns_switching = False
+        self._dns_polling = False
         self._pending_services_done: Optional[Callable[[List[str], str], None]] = None
 
         notify_cfg = cfg.get('notify', {})
@@ -187,6 +195,19 @@ class AppController:
                 self.last_message = '疑似服务商不正确：%s' % (payload.get('message') or '')
             elif event == EVENT_SERVICE_SUSPECTED:
                 self.last_message = '认证成功但网络仍不通，可能是服务商不正确'
+            elif event == 'dns_mode':
+                self.dns_mode = str(payload.get('mode') or '')
+                label = {'public': '公共 DNS（%s）' % '/'.join(self.daemon.repair.backup_dns or []),
+                         'carrier': '运营商 DNS（自动获取）'}.get(self.dns_mode, '未知')
+                self.last_message = '当前 DNS：%s' % label
+            elif event == 'wifi':
+                if payload.get('ok'):
+                    self.last_message = '已连接到目标网络：%s' % (payload.get('ssid') or '')
+                else:
+                    self.last_message = '等待连接「%s」（当前：%s）' % (
+                        payload.get('ssid') or '',
+                        payload.get('current') or '未连接',
+                    )
             elif event == EVENT_NET_REPAIR:
                 stage = str(payload.get('stage') or '')
                 label = '把 IP/DNS 改为自动获取' if stage == 'automatic' else '写回公共 DNS'
@@ -485,9 +506,15 @@ class AppController:
                 )
                 from ..portal import _portal_url_from_config
 
-                discovered = discovery.setup_config(
-                    user_id, password, service, portal_url=_portal_url_from_config(self.cfg)
-                )
+                try:
+                    discovered = discovery.setup_config(
+                        user_id, password, service, portal_url=_portal_url_from_config(self.cfg)
+                    )
+                except Exception as exc:
+                    if not (self.daemon.repair.enabled and self.daemon.recover_network('获取认证参数失败')):
+                        raise
+                    self._post('info', '已把 IP/DNS 改为自动获取，重新获取认证参数…')
+                    discovered = discovery.setup_config(user_id, password, service)
                 new_cfg = config_module.build_config_from_discovery(discovered, auto_cfg=auto, base_cfg=self.cfg)
                 path, backup = config_module.save_config(
                     self.config_path,
@@ -560,11 +587,188 @@ class AppController:
         suffix = '，原配置已备份' if backup else ''
         if enabled:
             servers = '/'.join((self.cfg.get('ipfix') or {}).get('backup_dns') or [])
-            return '已开启自动修复：登录失败时把 IP/DNS 改为自动获取，认证成功后写回 DNS %s%s' % (
+            return ('已开启自动修复：登录失败 / 连不上认证服务器 / 刷新不到认证地址时，'
+                    '把 IP/DNS 改为自动获取，认证成功后再写回 DNS %s%s') % (
                 servers or '-',
                 suffix,
             )
         return '已关闭登录失败自动修复 IP/DNS%s' % suffix
+
+    # ------------------------------------------------------------------ #
+    # 手动切换 DNS（公共 / 运营商）与实时展示当前档次
+    # ------------------------------------------------------------------ #
+    def refresh_dns_mode_async(self) -> bool:
+        """后台读一次当前 DNS 档次（界面定时调用；读的是网卡实际配置）。
+
+        用独立线程，不占用 ``busy`` 通道，避免每 2 秒的轮询把登录/切换按钮顶成不可用；
+        只有档次真的变化时才发事件（避免日志被刷屏）。
+        """
+
+        if self._dns_polling or self.dns_switching:
+            return False
+
+        def task() -> None:
+            try:
+                mode = self.daemon.dns_mode()
+            except Exception as exc:  # pragma: no cover - 环境异常
+                self.log.debug('读取 DNS 档次失败：%s', exc)
+                return
+            finally:
+                self._dns_polling = False
+            if mode != self.dns_mode:
+                self.dns_mode = mode
+                self._post('dns_mode', mode=mode)
+
+        self._dns_polling = True
+        threading.Thread(target=task, name='eporta-dns-mode', daemon=True).start()
+        return True
+
+    def force_dns_async(self, mode: str) -> bool:
+        """后台强制切换 DNS：'public' 写回公共 DNS，'carrier' 改为自动获取。"""
+
+        def task() -> None:
+            try:
+                ok, message = self.daemon.force_dns_mode(mode)
+                self.dns_mode = self.daemon.dns_mode()
+                self._post('dns_force', message, ok=ok, mode=mode)
+            finally:
+                self.dns_switching = False
+
+        # 暂停守护再切，避免守护同时也在改网卡（两边抢着写 DNS）
+        if not self._run_worker(task, 'eporta-dns-force', pause_watch=True):
+            return False
+        self.dns_switching = True
+        return True
+
+    # ------------------------------------------------------------------ #
+    # 只在指定 Wi-Fi 上自动登录
+    # ------------------------------------------------------------------ #
+    def wifi_ssid(self) -> str:
+        """配置里记下的目标 Wi-Fi（空串 = 不限制）。"""
+
+        return str((self.cfg.get('wifi') or {}).get('ssid') or '').strip()
+
+    def current_ssid(self) -> str:
+        """当前连接的 Wi-Fi 名称（读不到返回空串）。"""
+
+        from .. import wifi
+
+        try:
+            return wifi.current_ssid()
+        except Exception as exc:  # pragma: no cover - 环境异常
+            self.log.debug('读取当前 Wi-Fi 失败：%s', exc)
+            return ''
+
+    def wifi_options(self) -> List[str]:
+        """下拉框选项：不限网络 + 本机已保存的 Wi-Fi（当前目标即使没保存也列出来）。"""
+
+        from .. import wifi
+
+        options = [WIFI_ANY_LABEL]
+        try:
+            profiles = wifi.list_profiles()
+        except Exception as exc:  # pragma: no cover - 环境异常
+            self.log.debug('枚举已保存的 Wi-Fi 失败：%s', exc)
+            profiles = []
+        target = self.wifi_ssid()
+        if target and target not in profiles:
+            profiles.insert(0, target)
+        options.extend(profiles)
+        return options
+
+    def set_wifi_ssid(self, ssid: str) -> str:
+        """记住目标 Wi-Fi 并立即生效（写 config.yml，原文件备份）。"""
+
+        name = '' if str(ssid or '').strip() in ('', WIFI_ANY_LABEL) else str(ssid).strip()
+        try:
+            _path, backup = config_module.update_sections(self.config_path, {'wifi': {'ssid': name}})
+        except config_module.ConfigError as exc:
+            self.log.error('保存自动登录网络失败：%s', exc)
+            return '保存自动登录网络失败：%s' % exc
+
+        self.cfg.setdefault('wifi', {})['ssid'] = name
+        self.daemon.set_wifi_ssid(name)
+        suffix = '，原配置已备份' if backup else ''
+        if not name:
+            return '已改为在任意网络自动登录%s' % suffix
+        return '已记住「%s」：电脑连上这个 Wi-Fi 时自动登录%s' % (name, suffix)
+
+    # ------------------------------------------------------------------ #
+    # 重新探测认证地址（初次运行拿不到地址、或换网络后地址变了）
+    # ------------------------------------------------------------------ #
+    def refresh_portal_async(self) -> bool:
+        """后台重新探测认证页地址，成功后写回配置并重建守护。
+
+        Returns:
+            bool: 是否已启动后台任务（已有任务在执行时返回 False）。
+        """
+
+        def task() -> None:
+            from ..portal import PortalDiscovery
+
+            self._post('info', '正在重新探测校园网认证地址…')
+            discovery = PortalDiscovery(
+                probes=self.cfg.get('network', {}).get('probes'),
+                timeout=self.cfg.get('network', {}).get('timeout', 3),
+                logger=self.log,
+            )
+            try:
+                location = discovery.detect_location()
+            except Exception as exc:  # pragma: no cover - 探测异常
+                self._post('portal_refresh_fail', '探测认证地址失败：%s' % exc)
+                return
+
+            if location is None:
+                self._post('portal_refresh_fail', '当前已联网，网关不会返回认证页；断网后再刷新即可')
+                return
+            if not location:
+                # 开关开启时：连不上网关多半是 DNS 被改成公共 DNS，改自动后再试一次
+                if self.daemon.repair.enabled and self.daemon.recover_network('刷新不到认证地址'):
+                    self._post('info', '已把 IP/DNS 改为自动获取，重新探测认证地址…')
+                    try:
+                        location = discovery.detect_location()
+                    except Exception:
+                        location = ''
+                if not location:
+                    self._post(
+                        'portal_refresh_fail',
+                        '未能从网关获取认证页地址：请确认已连接校园网且尚未认证；'
+                        '已开启「DNS自动修复」时可稍后重试（会自动改回自动获取 DNS）',
+                    )
+                    return
+
+            info = discovery.build_info(location)
+            # 先真打开一次认证页：验证地址可用，并把 HTML 里的 wlanuserip / mac 补全
+            try:
+                page = discovery.open_portal(info)
+            except Exception as exc:
+                self._post('portal_refresh_fail', '已探测到认证页地址，但打不开认证页：%s' % exc)
+                return
+            extra = discovery.parse_portal_params(page)
+            if extra:
+                info = info.with_extra_params(extra)
+            updates: Dict[str, Dict[str, Any]] = {
+                'url': {'server': info.server},
+                'headers': {'Referer': info.portal_url},
+                # 新地址拿不到查询串时也要清空旧的，避免与上一网络环境的参数混用
+                'login_data': {'queryString': info.encoded_query},
+            }
+            try:
+                _path, backup = config_module.update_sections(self.config_path, updates)
+            except config_module.ConfigError as exc:
+                self._post('portal_refresh_fail', '已探测到认证地址，但写入配置失败：%s' % exc)
+                return
+
+            self.cfg.setdefault('url', {})['server'] = info.server
+            self.cfg.setdefault('headers', {})['Referer'] = info.portal_url
+            self.cfg.setdefault('login_data', {})['queryString'] = info.encoded_query
+            self.daemon = Daemon(self.cfg, notifier=self.notifier, logger=self.log, listener=self._on_daemon_event)
+            self.daemon.failures = self.failures
+            message = '已更新认证地址：%s%s' % (info.server, '（原配置已备份）' if backup else '')
+            self.log.info('%s', message)
+            self._post('portal_refresh_ok', message, server=info.server, portal_url=info.portal_url)
+
+        return self._run_worker(task, 'eporta-portal-refresh', pause_watch=True)
 
     # ------------------------------------------------------------------ #
     # 一键执行（保存配置后在当前进程内初始化）
@@ -583,6 +787,13 @@ class AppController:
             service = str(auto.get('service') or '')
             if not user_id or not password:
                 self._post('bootstrap_fail', '一键执行失败：缺少学号或密码')
+                return
+
+            if self.daemon.wifi_ssid and not self.daemon.wifi_ready():
+                self._post(
+                    'bootstrap_fail',
+                    '当前不在目标 Wi-Fi「%s」，已跳过自动初始化；连上该网络后再点「一键执行」' % self.daemon.wifi_ssid,
+                )
                 return
 
             self._post('bootstrap_progress', '一键执行：检测当前网络状态…')
@@ -616,8 +827,16 @@ class AppController:
                 try:
                     discovered = discovery.setup_config(user_id, password, service)
                 except Exception as exc:
-                    self._post('bootstrap_fail', '一键执行失败：%s' % exc)
-                    return
+                    # 开关开启时：连不上网关通常是 DNS 被改成公共 DNS，改自动后重试一次
+                    if not (self.daemon.repair.enabled and self.daemon.recover_network('获取认证参数失败')):
+                        self._post('bootstrap_fail', '一键执行失败：%s' % exc)
+                        return
+                    self._post('bootstrap_progress', '一键执行：已把 IP/DNS 改为自动获取，重试获取参数…')
+                    try:
+                        discovered = discovery.setup_config(user_id, password, service)
+                    except Exception as retry_exc:
+                        self._post('bootstrap_fail', '一键执行失败：%s' % retry_exc)
+                        return
 
             self._post('bootstrap_progress', '一键执行：写入认证参数…')
             try:

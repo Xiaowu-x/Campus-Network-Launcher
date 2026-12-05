@@ -376,9 +376,10 @@ def test_repair_available_again_after_success(config_factory):
         ]
     )
     repair = FakeRepair()
-    daemon, _ = build_daemon(cfg, client=client, probes=[offline_probe()], extra={'repair': repair})
+    daemon, clock = build_daemon(cfg, client=client, probes=[offline_probe()], extra={'repair': repair})
 
     daemon.login_once()
+    clock.time += 601          # 越过进程级修复间隔
     daemon.login_once()
 
     assert repair.automatic_calls == 2

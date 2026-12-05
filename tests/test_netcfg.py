@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import re
+
+import pytest
 from typing import Any, Dict, List, Optional
 
 from campus_network_launcher import config
@@ -391,7 +393,7 @@ def test_config_normalizes_ipfix_section(tmp_path):
 def test_config_ipfix_defaults_when_missing(tmp_path):
     cfg = config.load_config(_write_config(str(tmp_path)))
 
-    assert cfg['ipfix']['enabled'] is True  # 生产默认开启：登录失败才生效
+    assert cfg['ipfix']['enabled'] is False  # 默认关闭：需要的用户在主界面勾选
     assert cfg['ipfix']['backup_dns'] == ['223.5.5.5', '1.1.1.1']
     assert cfg['ipfix']['wait_after_reset'] == 6
 
@@ -420,3 +422,96 @@ def test_update_option_field_creates_missing_section(tmp_path):
 
     loaded = config.load_config(str(path), allow_incomplete=True)
     assert loaded['ipfix']['enabled'] is True
+
+def test_update_sections_keeps_other_fields(tmp_path):
+    from campus_network_launcher import config as config_module
+
+    path = tmp_path / 'config.yml'
+    path.write_text(
+        'url:\n  server: http://old\n  login: /l\nlogin_data:\n  userId: a\n  queryString: q\n',
+        encoding='utf-8',
+    )
+
+    config_module.update_sections(str(path), {'url': {'server': 'http://new'}})
+
+    import yaml
+
+    loaded = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert loaded['url']['server'] == 'http://new'
+    assert loaded['url']['login'] == '/l'
+    assert loaded['login_data']['userId'] == 'a'
+
+
+def test_update_sections_refuses_when_layout_would_lose_fields(tmp_path):
+    """行内映射这种非标准写法按行编辑会误伤，宁可报错也不写坏配置。"""
+
+    from campus_network_launcher import config as config_module
+
+    path = tmp_path / 'config.yml'
+    original = 'url: {server: http://old, login: /l}\nlogin_data: {userId: a}\n'
+    path.write_text(original, encoding='utf-8')
+
+    with pytest.raises(config_module.ConfigError):
+        config_module.update_sections(str(path), {'url': {'server': 'http://new'}})
+
+    assert path.read_text(encoding='utf-8') == original
+
+
+def test_build_config_from_discovery_keeps_wifi_selection():
+    """自动配置写回时不能把用户选的目标 Wi-Fi 清掉。"""
+
+    from campus_network_launcher import config as config_module
+
+    discovered = {
+        'url': {'server': 'http://10.0.0.1'},
+        'login_data': {'userId': '2023000001', 'queryString': 'q'},
+        'headers': {},
+    }
+    base = {'wifi': {'ssid': 'ZJGM-学生', 'auto_connect': True}, 'ipfix': {'enabled': False}}
+
+    cfg = config_module.build_config_from_discovery(discovered, auto_cfg={'enabled': True}, base_cfg=base)
+
+    assert cfg['wifi']['ssid'] == 'ZJGM-学生'
+    assert cfg['ipfix']['enabled'] is False
+
+
+def test_backups_go_to_backups_subdirectory(tmp_path):
+    """所有配置备份统一放在 <配置目录>/backups/ 下，不和程序文件混在一起。"""
+
+    from campus_network_launcher import config as config_module
+
+    path = tmp_path / 'config.yml'
+    path.write_text('main:\n  version: 3\nipfix:\n  enabled: true\n', encoding='utf-8')
+
+    _target, backup = config_module.update_option_field(str(path), 'ipfix', 'enabled', False)
+
+    assert backup.startswith(str(tmp_path / 'backups'))
+    assert os.path.isfile(backup)
+    assert (tmp_path / 'backups').is_dir()
+    # 配置目录里不应再出现散落的 .bak 文件
+    assert not list(tmp_path.glob('config.yml.bak-*'))
+
+
+def test_save_config_backup_also_uses_backups_dir(tmp_path):
+    from campus_network_launcher import config as config_module
+
+    path = tmp_path / 'config.yml'
+    path.write_text('main:\n  version: 3\n', encoding='utf-8')
+    cfg = config_module.load_config(str(path), allow_incomplete=True)
+
+    _target, backup = config_module.save_config(str(path), cfg)
+
+    assert backup.startswith(str(tmp_path / 'backups'))
+    assert os.path.isfile(backup)
+
+
+def test_update_auto_fields_backup_uses_backups_dir(tmp_path):
+    from campus_network_launcher import config as config_module
+
+    path = tmp_path / 'config.yml'
+    path.write_text('main:\n  version: 3\nauto:\n  enabled: false\n', encoding='utf-8')
+
+    _target, backup = config_module.update_auto_fields(str(path), {'enabled': True})
+
+    assert backup.startswith(str(tmp_path / 'backups'))
+    assert os.path.isfile(backup)
