@@ -67,12 +67,13 @@
 
 ## 快速开始
 
-仓库只存放源码与文档，不含打包好的二进制；发布包由维护者本机打包产出：
+仓库只存放源码与文档，二进制看 **[Releases](https://github.com/Xiaowu-x/Campus-Network-Launcher/releases)**（最新 [v2.0.2](https://github.com/Xiaowu-x/Campus-Network-Launcher/releases/tag/v2.0.2)）：
 
-- `Campus Network Launcher v2.0.2 分享版.zip`：解压到任意目录（例如 `D:\Campus Network Launcher 2`）即可使用，
+- `Campus.Network.Launcher.v2.0.2.windows-x64.zip`（分享版）：解压到任意目录（例如 `D:\Campus Network Launcher 2`）即可使用，
   目录内是 `Campus Network Launcher.exe`、`config.yml`（模板）、`README.md`、`LICENSE`、`使用说明.txt`；
-- `Campus Network Launcher v2.0.2 源码.zip`：与本仓库同版本的源码（AGPL-3.0 要求随分发提供）；
+- `Campus.Network.Launcher.v2.0.2.source.zip`：与本仓库同版本的源码（AGPL-3.0 要求随分发提供）；
 - 覆盖升级：先右键托盘图标退出旧实例，替换 EXE 即可，**保留自己的 `config.yml`**。
+- 本机自打包产物的文件名是中文的（`…v2.0.2 分享版.zip` / `…v2.0.2 源码.zip`），内容与 Release 附件逐字节一致，只是下载附件用的是历史沿用下来的 ASCII 文件名。
 
 ### 方式一：图形界面（推荐）
 
