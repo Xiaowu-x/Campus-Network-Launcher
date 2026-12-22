@@ -1,0 +1,425 @@
+using Campus;
+using System.Net;
+using System.Net.Http;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+internal sealed class FakePortal : HttpMessageHandler
+{
+    public bool Online;
+    public int Logins;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        var url = req.RequestUri!;
+        if (url.Host == "probe.test")
+        {
+            if (Online) return new(HttpStatusCode.NoContent);
+            var res = new HttpResponseMessage(HttpStatusCode.Redirect);
+            res.Headers.Location = new Uri("https://campus.test/eportal/index.jsp?mac=123&wlanuserip=10.0.0.8");
+            return res;
+        }
+        if (url.Host != "campus.test") throw new Exception("unexpected host");
+        string content = "OK";
+        if (url.Query == "?method=pageInfo")
+            content = """{"service":{"ISP":{"serviceShowName":"中国电信","serviceDefault":true}}}""";
+        if (url.Query == "?method=login")
+        {
+            string body = await req.Content!.ReadAsStringAsync(ct);
+            if (!body.Contains("service=ISP") || !body.Contains("queryString=mac%253D123")) throw new Exception("form");
+            Logins++;
+            Online = true;
+            content = """{"result":"success"}""";
+        }
+        if (url.Query == "?method=logout")
+        {
+            Online = false;
+            content = """{"result":"success"}""";
+        }
+        return new(HttpStatusCode.OK) { Content = new StringContent(content) };
+    }
+}
+
+internal sealed class DiscoveryHandler(string failure) : HttpMessageHandler
+{
+    public int PageRequests;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        var uri = req.RequestUri!;
+        static HttpResponseMessage Redirect(string to) => new(HttpStatusCode.Redirect) { Headers = { Location = new Uri(to, UriKind.RelativeOrAbsolute) } };
+        if (uri.Host == "probe.test") return Redirect("https://old.test/eportal/index.jsp?mac=123");
+        if (uri.Host == "old.test")
+        {
+            if (uri.Query == "?method=pageInfo") PageRequests++;
+            if (failure == "get" || req.Method == HttpMethod.Post) return new(HttpStatusCode.InternalServerError);
+            return new(HttpStatusCode.OK);
+        }
+        if (uri.Host != "campus.test")
+            return failure == "all" ? Redirect("https://old.test/eportal/index.jsp?mac=123") :
+                new(HttpStatusCode.OK) { Content = new StringContent("<script>location.replace('https://campus.test/start')</script>") };
+        if (uri.AbsolutePath == "/start") return Redirect("/eportal/index.jsp?wlanuserip=10.0.0.8&mac=123");
+        if (uri.AbsolutePath == "/eportal/index.jsp") return Redirect("/eportal/form");
+        if (req.Method == HttpMethod.Get)
+            return new(HttpStatusCode.OK) { Content = new StringContent(
+                """<script>var t = new Date(); var port = getPort();</script><input name="nasid" value="campus01">""") };
+        if (uri.Query != "?method=pageInfo") throw new Exception("unexpected submission");
+        var form = await req.Content!.ReadAsStringAsync(ct);
+        if (!form.Contains("mac%253D123") || !form.Contains("wlanuserip%253D10.0.0.8") ||
+            req.Content.Headers.ContentType?.CharSet != "UTF-8") return new(HttpStatusCode.InternalServerError);
+        return new(HttpStatusCode.OK) { Content = new StringContent("""{"service":{"ISP":{}}}""") };
+    }
+}
+
+// 多个探测地址指向同一认证页，手填入口只返回服务商列表。
+internal sealed class PortalFailure(string scenario) : HttpMessageHandler
+{
+    public int Requests, Logins;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        var uri = req.RequestUri!;
+        HttpResponseMessage Reply(string text) => new(HttpStatusCode.OK) { Content = new StringContent(text) };
+        HttpResponseMessage Respond()
+        {
+            if (uri.Host != "campus.test")
+                return new(HttpStatusCode.Redirect) { Headers = { Location =
+                    new Uri("https://campus.test/eportal/index.jsp?wlanuserip=1&url=" + uri.Host) } };
+            if (req.Method == HttpMethod.Get)
+                return Reply(scenario == "jump" && uri.Query == "" ?
+                    "<script>location.href='/eportal/index.jsp?wlanuserip=1&amp;mac=123&amp;wlanacip=2'</script>" : "OK");
+            if (uri.Query == "?method=pageInfo")
+            {
+                if (req.Headers.Referrer?.Query.Length > 0 && scenario == "missing")
+                {
+                    Requests++;
+                    return new(HttpStatusCode.InternalServerError);
+                }
+                return Reply("""{"service":{"ISP":{}}}""");
+            }
+            if (uri.Query != "?method=login") throw new Exception("unexpected request");
+            Logins++;
+            var json = """{"result":"fail","msg":"认证参数错误：私密内容","errorCode":1002}""";
+            return new(HttpStatusCode.OK) { Content = new ByteArrayContent(System.Text.Encoding.GetEncoding(936).GetBytes(json)) };
+        }
+        return Task.FromResult(Respond());
+    }
+}
+
+internal sealed class RedirectPortal(string mode) : HttpMessageHandler
+{
+    const string Query = "wlanuserip=abc&mac=123&wlanacname=ac&ssid=&url=xyz";
+    const string Entry = "https://campus.test/eportal/index.jsp?";
+    public int Probes, Logins, Failures, Posts;
+    public bool Online;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        static HttpResponseMessage Reply(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
+        var uri = req.RequestUri!;
+        if (uri.Host == "sso.test")
+        {
+            if (req.Method != HttpMethod.Get) { Failures++; return new(HttpStatusCode.InternalServerError); }
+            return Reply("eportal");
+        }
+        if (uri.Host != "campus.test")
+        {
+            if (Online) return new(HttpStatusCode.NoContent);
+            Probes++;
+            var query = mode switch
+            {
+                "first" when Probes > 1 => "url=xyz",
+                "script" or "hidden" or "only-url" => "url=xyz",
+                "encoded" => Uri.EscapeDataString(Query),
+                "wrapped" => "queryString=" + Uri.EscapeDataString(Query),
+                _ => Query
+            };
+            if (mode == "sso") query += "&nasid=id&nasip=n&vid=v&port=p&nasportid=a&t=b&apmac=&snmpagentip=";
+            var start = mode is "upgrade" or "sso" ? Entry.Replace("https:", "http:") : Entry;
+            return new(HttpStatusCode.Redirect) { Headers = { Location = new Uri(start + query) } };
+        }
+        if (mode == "sso" && req.Method == HttpMethod.Get)
+            return new(HttpStatusCode.Redirect) { Headers = { Location = new Uri("https://sso.test/login?service=https%3A%2F%2Fcampus.test%2F") } };
+        if (mode == "sso" && (uri.Scheme != "http" || req.Headers.Referrer?.Query.Split('&').Length != 13))
+            throw new Exception("lost original portal");
+        if (mode == "upgrade" && uri.Scheme == "http")
+            return new(HttpStatusCode.Redirect) { Headers = { Location = new Uri(Entry + "lang=zh") } };
+        if (req.Method == HttpMethod.Get)
+            return Reply(mode == "script" && uri.Query == "?url=xyz"
+                ? $"<script>location.replace('{Entry + Query}')</script>"
+                : mode == "hidden" ? $"<input value='{Uri.EscapeDataString(Query)}' name='queryString' type='hidden'>" : "OK");
+        var body = await req.Content!.ReadAsStringAsync(ct);
+        Posts++;
+        if (mode == "only-url" && uri.Query == "?method=pageInfo") return Reply("""{"service":{"ISP":{}}}""");
+        if (!body.Contains("queryString=" + Uri.EscapeDataString(Uri.EscapeDataString(Query))))
+        {
+            Failures++;
+            return new(HttpStatusCode.InternalServerError);
+        }
+        if (uri.Query == "?method=pageInfo") return Reply("""{"service":{"ISP":{}}}""");
+        if (uri.Query != "?method=login") throw new Exception("unexpected action");
+        Logins++;
+        Online = mode != "not-online";
+        return Reply("""{"result":"success"}""");
+    }
+}
+
+static class Tests
+{
+    static void Check(bool ok, string name)
+    {
+        if (!ok) throw new Exception(name);
+        Console.WriteLine("PASS " + name);
+    }
+    static async Task Reject(Func<Task> action, string name)
+    {
+        try { await action(); }
+        catch (InvalidDataException) { Check(true, name); return; }
+        throw new Exception("accepted " + name);
+    }
+    static async Task TestUpdates(string dir)
+    {
+        using var stream = new MemoryStream();
+        void BuildZip(params string[] paths)
+        {
+            stream.SetLength(0);
+            using var zip = new ZipArchive(stream, ZipArchiveMode.Create, true);
+            foreach (var entry in paths)
+            {
+                using var writer = new StreamWriter(zip.CreateEntry(entry).Open());
+                writer.Write("new");
+            }
+        }
+        BuildZip(Updates.Exe, "config.yml", "../extra.txt");
+        var hash = Convert.ToHexString(SHA256.HashData(stream.ToArray()));
+        string name = "Campus.Network.Launcher.v2.0.10.windows-x64.zip";
+        var json = JsonSerializer.Serialize(new
+        {
+            draft = false,
+            prerelease = false,
+            tag_name = "v2.0.10",
+            body = "notes",
+            assets = new object[]{new{name="source.zip"},new{name,digest="sha256:"+hash,size=stream.Length,
+                browser_download_url=$"https://github.com/{Updates.Repository}/releases/download/v2.0.10/{name}"}}
+        });
+        var release = Updates.Parse(json, new Version(2, 0, 9))!;
+        Check(release.Notes == "notes" && release.Version.Build == 10, "numeric version and correct asset");
+        Check(Updates.Parse(json, release.Version) == null && Updates.Parse(json, new Version(3, 0, 0)) == null, "no downgrade");
+        foreach (var bad in new[] { json.Replace("github.com", "example.org"), json.Replace(hash, ""), json.Replace("false", "true"), json.Replace("windows-x64", "source") })
+            await Reject(() => Task.FromResult(Updates.Parse(bad, new Version(2, 0, 4))), "reject invalid metadata");
+        var incoming = Path.Combine(dir, "incoming");
+        var target = Path.Combine(dir, "app");
+        var backup = Path.Combine(dir, "backup");
+        var cfg = Path.Combine(dir, "config.yml");
+        File.WriteAllText(cfg, "preserved");
+        File.WriteAllText(target, "old");
+        Task Extract(Release item)
+        {
+            stream.Position = 0;
+            return Updates.Extract(stream, item, incoming, new Progress<int>(), CancellationToken.None);
+        }
+        await Reject(() => Extract(release with { Digest = new string('0', 64) }), "reject corrupt download");
+        await Reject(() => Extract(release with { Size = 1 }), "reject wrong size");
+        await Extract(release);
+        Check(File.ReadAllText(incoming) == "new" && File.ReadAllText(cfg) == "preserved" &&
+            !File.Exists(Path.Combine(dir, "..", "extra.txt")), "only main executable extracted");
+        try { Updates.Replace(incoming, target, backup, () => throw new TimeoutException()); }
+        catch (TimeoutException) { }
+        Check(File.ReadAllText(target) == "old", "rollback");
+
+        const string nested = "Campus Network Launcher/Campus Network Launcher.exe";
+        Task ExtractZip(params string[] paths)
+        {
+            BuildZip(paths);
+            return Extract(release with { Size = stream.Length, Digest = Convert.ToHexString(SHA256.HashData(stream.ToArray())) });
+        }
+        await Reject(() => ExtractZip(Updates.Exe, nested), "reject duplicate main executables");
+        await Reject(() => ExtractZip("other/" + Updates.Exe), "reject unexpected folder");
+        await ExtractZip(nested, "Campus Network Launcher/config.yml");
+        Check(File.ReadAllText(incoming) == "new" && File.ReadAllText(cfg) == "preserved" &&
+            !Directory.Exists(Path.Combine(dir, "Campus Network Launcher")), "folder update without extra nesting");
+        Updates.Replace(incoming, target, backup, () => { });
+        Check(File.ReadAllText(target) == "new" && File.ReadAllText(backup) == "old", "atomic replace");
+    }
+
+    static async Task TestRejections(string path)
+    {
+        var cfg = new Settings(path);
+        var entry = Portal.ParseEntry("https://campus.test")!;
+        cfg.Edit(s => Portal.StoreEntry(s, entry, ""));
+        var missing = new PortalFailure("missing");
+        using var portal = new Portal(cfg, missing);
+        string reason = "";
+        try { await portal.Authenticate(false, default); }
+        catch (InvalidDataException e) { reason = Messages.Describe(e); }
+        Console.WriteLine($"模拟网关：相同参数失败次数={missing.Requests}，无参数登录次数={missing.Logins}，提示={reason}");
+        var response = new PortalFailure("jump");
+        using var other = new Portal(cfg, response);
+        var page = await other.LoadPage(entry, default);
+        string detail = "";
+        try { await other.Authenticate(false, default); }
+        catch (InvalidDataException e) { detail = Messages.Describe(e); }
+        Console.WriteLine($"模拟网关：跳转参数数目={page.Query.Split('&', StringSplitOptions.RemoveEmptyEntries).Length}，提示={detail}");
+        Check(missing.Requests == 1 && missing.Logins == 0 && reason.Contains("完整"), "avoid repeated 500 and empty login");
+        Check(page.Mac == "123" && page.Query == "wlanuserip=1&mac=123&wlanacip=2" && page.Address.Query == "?" + page.Query, "follow login page script with parameters");
+        Check(response.Logins == 1 && detail.Contains("参数") && detail.Contains("1002") && !detail.Contains("私密"),
+            "localized GBK rejection without raw server text");
+    }
+
+    static async Task TestCore(Settings cfg, FakePortal server, Portal portal)
+    {
+        Check(cfg.User == "00123" && cfg.Password == "demo" && cfg.Get("auto", "password").StartsWith("dpapi:"), "v3 and DPAPI");
+        var monitor = new MonitorService(cfg, portal, Console.WriteLine);
+        Check(Portal.ParseEntry("  ") == null && Portal.ParseEntry(" 10.0.0.1:8080 ")?.AbsoluteUri ==
+            "http://10.0.0.1:8080/eportal/index.jsp", "blank or IP with port");
+        Check(Portal.ParseEntry("campus.test")?.Host == "campus.test", "bare hostname");
+        foreach (var bad in new[] { "ftp://campus.test", "https://user:pass@campus.test", "bad host",
+            "https://campus.test/?password=x", "https://campus.test/eportal/InterFace.do?method=login" })
+        {
+            try { Portal.ParseEntry(bad); throw new Exception("invalid entry accepted"); }
+            catch (InvalidDataException) { }
+        }
+        Check(true, "reject unsafe manual addresses");
+        server.Online = true;
+        var entry = Portal.ParseEntry("https://campus.test/eportal/index.jsp?mac=123&ssid=a%20b")!;
+        cfg.Edit(s => Portal.StoreEntry(s, entry, entry.Query.TrimStart('?')));
+        var profile = new Settings(cfg.FileName);
+        Check(profile.Server == "https://campus.test" && profile.Get("headers", "Referer") == entry.AbsoluteUri &&
+            profile.Get("login_data", "queryString") == Uri.EscapeDataString("mac=123&ssid=a%20b"), "manual URL persisted");
+        await monitor.Login(default);
+        await monitor.Refresh(default);
+        Check(server.Online && server.Logins == 0 && cfg.Services.Contains("中国电信"), "online manual refresh without login");
+        try { await portal.Discover(default, false, false); throw new Exception("reused cleared entry"); }
+        catch (InvalidDataException e) { Check(e.Message.Contains("已联网"), "no stale lookup when cleared"); }
+        cfg.Edit(s => Portal.StoreEntry(s, null, ""));
+        Check(cfg.Server == "" && cfg.Get("headers", "Referer") == "" && cfg.Get("login_data", "queryString") == "",
+            "clear saved address and parameters");
+        try { await monitor.Refresh(default); throw new Exception("missing online warning"); }
+        catch (InvalidDataException e) { Check(e.Message.Contains("账号设置"), "online without saved address"); }
+        server.Online = false;
+        try { await monitor.Login(default); } catch (UnauthorizedAccessException) { }
+        Check(server.Logins == 0, "no account submitted before server confirmation");
+        portal.Approve = addr => addr.Host == "campus.test";
+        await monitor.Watch(default, 1);
+        Check(server.Logins == 1 && monitor.Online == true, "watch and login");
+        await monitor.Login(default);
+        Check(server.Logins == 1, "online connection preserved");
+        await monitor.Logout(default);
+        Check(monitor.Online == false && !server.Online, "logout");
+        var saved = new Settings(cfg.FileName);
+        Check(saved.Password == "demo" && saved.Services.Contains("中国电信") && saved.Server == "https://campus.test", "profile persisted");
+        File.AppendAllText(saved.FileName, "\n# edited");
+        try { saved.Edit(s => s.Put("wifi", "ssid", "changed")); throw new Exception("lost edits"); }
+        catch (IOException) { Check(true, "external edits protected"); }
+    }
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+        var dir = Directory.CreateTempSubdirectory("cnl-tests-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "demo.yml");
+            File.WriteAllText(path, "main:\n  version: 3\nauto:\n  enabled: true\n  user_id: '00123'\n  password: demo\nnetwork:\n  probes: [http://probe.test/generate_204]\n");
+            var cfg = new Settings(path);
+            cfg.Edit(s => s.Put("auto", "service", "中国电信"));
+            var server = new FakePortal();
+            using var portal = new Portal(cfg, server);
+            if (args.Contains("--preview"))
+            {
+                Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                Application.EnableVisualStyles();
+                Campus.Program.Args = ["--no-watch", "--no-tray", "--quiet"];
+                Campus.Program.LogFile = Path.Combine(dir.FullName, "demo.log");
+                server.Online = true;
+                if (args.Contains("--preview-setup")) cfg.Edit(s => s.Put("auto", "user_id", "00000000000"));
+                else cfg.Edit(s => s.Put("url", "server", "https://campus.test"));
+                using var window = new Dashboard(cfg, portal);
+                window.Text += " [界面预览]";
+                using var timer = new System.Windows.Forms.Timer { Interval = 120000 };
+                timer.Tick += (_, _) =>
+                {
+                    foreach (Form dialog in window.OwnedForms) dialog.Close();
+                    window.Close();
+                };
+                timer.Start();
+                if (args.Contains("--preview-error"))
+                    window.Shown += (_, _) => window.BeginInvoke(async () =>
+                    {
+                        using var failing = new Portal(cfg, new DiscoveryHandler("all"));
+                        try { await failing.Discover(default, false); }
+                        catch (HttpRequestException e) { Messages.Show(window, Messages.Describe(e), "刷新服务商列表失败"); }
+                    });
+                if (args.Contains("--preview-update"))
+                    window.Shown += (_, _) => window.BeginInvoke(() =>
+                    {
+                        var example = new Release(new Version(2, 0, 5),
+                            "演示更新（非真实发布）\r\n\r\n• 优化断线重连提示\r\n• 改进服务商列表刷新",
+                            new Uri("https://example.invalid/"), "", 20 * 1048576);
+                        window.ConfirmUpdate(example, true);
+                    });
+                Application.Run(window);
+                return;
+            }
+            TestUpdates(dir.FullName).GetAwaiter().GetResult();
+            foreach (var failure in new[] { "get", "post", "all" })
+            {
+                var handler = new DiscoveryHandler(failure);
+                using var discovery = new Portal(cfg, handler);
+                try
+                {
+                    var page = discovery.Discover(default, false).GetAwaiter().GetResult();
+                    Check(failure != "all" && page.Server == "https://campus.test" && page.Mac == "123" &&
+                        page.Query == "wlanuserip=10.0.0.8&mac=123&nasid=campus01", "alternate portal after " + failure);
+                }
+                catch (HttpRequestException e) when (failure == "all")
+                {
+                    var description = Messages.Describe(e);
+                    Check(description.Contains("500") && description.Contains("认证参数") && !description.Contains("mac=")
+                        && handler.PageRequests == 1, "deduplicate and explain HTTP 500");
+                }
+            }
+            Check(Messages.Describe(new HttpRequestException("Internal Server Error", null, HttpStatusCode.InternalServerError))
+                .Contains("服务器内部错误"), "Chinese HTTP error");
+            Check(Messages.Describe(new IOException("Access denied: 测试目录")).StartsWith("读写文件失败"), "hide raw paths");
+            Check(Messages.Rejection("Invalid password").Contains("密码") && Messages.Rejection("Unknown service").Contains("服务商"), "Chinese portal errors");
+            var rejectionPath = Path.Combine(dir.FullName, "rejection.yml");
+            File.Copy(path, rejectionPath);
+            var diag = new RedirectPortal("upgrade");
+            using (var client = new Portal(new Settings(), diag))
+            {
+                var trace = new List<string>();
+                client.Diagnose(trace.Add, default).GetAwaiter().GetResult();
+                string report = string.Join("\n", trace);
+                Check(diag.Posts == 0 && report.Contains("终端字段存在") && report.Contains("升级到 HTTPS") &&
+                    !report.Contains("campus.test") && !report.Contains("abc") && !report.Contains("123") &&
+                    !report.Contains("xyz") && !report.Contains("lang=zh"), "GET-only offline report without raw addresses or values");
+            }
+            var passed = true;
+            foreach (var mode in new[] { "first", "script", "encoded", "wrapped", "hidden", "upgrade", "sso", "only-url", "not-online" })
+            {
+                var test = Path.Combine(dir.FullName, mode + ".yml");
+                File.Copy(path, test);
+                var profile = new Settings(test);
+                profile.Edit(s => Portal.StoreEntry(s, Portal.ParseEntry(mode == "sso" ? "http://campus.test" : "https://campus.test"), ""));
+                var handler = new RedirectPortal(mode);
+                using var gateway = new Portal(profile, handler);
+                var events = new List<string>();
+                var service = new MonitorService(profile, gateway, events.Add);
+                try
+                {
+                    if (mode == "not-online") service.Login(default).GetAwaiter().GetResult();
+                    else service.Watch(default, 1).GetAwaiter().GetResult();
+                }
+                catch (IOException e) { events.Add(e.Message); }
+                Console.WriteLine($"{mode}: probes {handler.Probes}, HTTP 500 {handler.Failures}, logins {handler.Logins}, online {service.Online}: {string.Join(" / ", events)}");
+                passed &= handler.Logins == (mode == "only-url" ? 0 : 1) && handler.Failures == 0 &&
+                    service.Online == (mode is not ("not-online" or "only-url"));
+            }
+            Check(passed, "preserve gateway parameters and verify connectivity");
+            TestRejections(rejectionPath).GetAwaiter().GetResult();
+            TestCore(cfg, server, portal).GetAwaiter().GetResult();
+            if (args.Contains("--github"))
+                Console.WriteLine("Latest: " + (Updates.Latest(default).GetAwaiter().GetResult()?.Version.ToString() ?? "no newer release"));
+        }
+        finally { dir.Delete(true); }
+    }
+}
