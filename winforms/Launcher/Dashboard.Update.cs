@@ -71,6 +71,7 @@ internal sealed partial class Dashboard
                 if (!automatic) Messages.Show(this, $"当前版本 v{Program.Current}，没有更新的正式版。", "检查更新");
                 return;
             }
+            if (automatic) Notify("update", $"发现新版本 v{release.Version}，请在设置中查看更新。");
             if (!Visible || !Enabled || busy) { Report($"发现 v{release.Version}，请点击检查更新。"); return; }
             if (!ConfirmUpdate(release, Updates.Portable) || busy || exiting) return;
 

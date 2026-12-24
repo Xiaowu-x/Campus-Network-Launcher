@@ -59,7 +59,9 @@ internal record Page(Uri Address, string Query, string Mac, Dictionary<string, s
 internal sealed class Portal : IDisposable
 {
     private readonly Settings cfg;
-    private readonly HttpClient client;
+    private HttpClient client;
+    private string boundWifi;
+    private readonly bool useTransport;
     private readonly List<Probe> probes = [];
     private const string Api = "/eportal/InterFace.do?method=";
     public Func<Uri, bool>? Approve { get; set; }
@@ -67,11 +69,9 @@ internal sealed class Portal : IDisposable
     public Portal(Settings settings, HttpMessageHandler? handler = null)
     {
         cfg = settings;
-        client = new(handler ?? CreateTransport())
-        { Timeout = Timeout.InfiniteTimeSpan, MaxResponseContentBufferSize = 512 * 1024 };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.51 Safari/537.36 Edg/99.0.1150.39");
-        client.DefaultRequestHeaders.Accept.ParseAdd("*/*");
-        client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("zh-CN,zh;q=0.9");
+        boundWifi = cfg.Wifi;
+        useTransport = handler == null;
+        client = CreateClient(boundWifi, handler);
         if (cfg.Node("network", "probes") is YamlSequenceNode list)
         {
             foreach (var entry in list)
@@ -94,8 +94,17 @@ internal sealed class Portal : IDisposable
             new("http://www.msftconnecttest.com/connecttest.txt","Microsoft Connect Test")]);
     }
 
-    // 双网测试仅约束校园网请求，不改变系统路由或 GitHub 的连接。
-    private static SocketsHttpHandler CreateTransport()
+    static HttpClient CreateClient(string target, HttpMessageHandler? handler = null)
+    {
+        var http = new HttpClient(handler ?? CreateTransport(target))
+        { Timeout = Timeout.InfiniteTimeSpan, MaxResponseContentBufferSize = 512 * 1024 };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.51 Safari/537.36 Edg/99.0.1150.39");
+        http.DefaultRequestHeaders.Accept.ParseAdd("*/*");
+        http.DefaultRequestHeaders.AcceptLanguage.ParseAdd("zh-CN,zh;q=0.9");
+        return http;
+    }
+    // 仅约束认证和复核连接；切换目标时不复用旧网卡上的连接或 Cookie。
+    private static SocketsHttpHandler CreateTransport(string wifi)
     {
         var http = new SocketsHttpHandler
         {
@@ -103,14 +112,17 @@ internal sealed class Portal : IDisposable
             UseProxy = false,
             AutomaticDecompression = DecompressionMethods.All
         };
-        if (Program.Has("--wifi-only"))
-            http.ConnectCallback = (context, ct) => ConnectWifi(context.DnsEndPoint, ct);
+        if (wifi != "" || Program.Has("--wifi-only"))
+        {
+            http.PooledConnectionLifetime = TimeSpan.Zero;
+            http.ConnectCallback = (context, ct) => ConnectWifi(context.DnsEndPoint, wifi, ct);
+        }
         return http;
     }
 
-    private static async ValueTask<Stream> ConnectWifi(DnsEndPoint target, CancellationToken ct)
+    private static async ValueTask<Stream> ConnectWifi(DnsEndPoint target, string wifi, CancellationToken ct)
     {
-        var (index, ip) = WindowsNetwork.WifiSource();
+        var (index, ip) = await Task.Run(() => WindowsNetwork.WifiSource(wifi), ct);
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         try
         {
@@ -128,6 +140,11 @@ internal sealed class Portal : IDisposable
         ? uri : throw new InvalidDataException("认证地址无效");
     private async Task<HttpResponseMessage> Send(HttpRequestMessage req, int seconds, CancellationToken ct)
     {
+        if (useTransport && boundWifi != cfg.Wifi)
+        {
+            client.Dispose();
+            client = CreateClient(boundWifi = cfg.Wifi);
+        }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(seconds));
         try { return await client.SendAsync(req, limit.Token); }
@@ -142,9 +159,9 @@ internal sealed class Portal : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(cfg.Number("daemon", "probe_timeout", 3)));
         try
         {
-            if (Program.Has("--wifi-only"))
+            if (cfg.Wifi != "" || Program.Has("--wifi-only"))
             {
-                using var stream = await ConnectWifi(new DnsEndPoint(uri.Host, uri.Port), timeout.Token);
+                using var stream = await ConnectWifi(new DnsEndPoint(uri.Host, uri.Port), cfg.Wifi, timeout.Token);
                 return true;
             }
             await tcp.ConnectAsync(uri.Host, uri.Port, timeout.Token);

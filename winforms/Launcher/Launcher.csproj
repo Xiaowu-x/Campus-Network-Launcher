@@ -1,20 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Campus Network Launcher</AssemblyName>
     <RootNamespace>Campus</RootNamespace>
     <Product>Campus Network Launcher</Product>
-    <Version>2.0.4</Version>
+    <Version>2.0.5</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationIcon>../../campus_network_launcher/assets/wangluo.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Local/Furina.jpg" Condition="Exists('Local/Furina.jpg')" LogicalName="Campus.Portrait.jpg" />
+    <EmbeddedResource Include="Assets/Breeze.jpg" Condition="!Exists('Local/Furina.jpg')" LogicalName="Campus.Portrait.jpg" />
     <InternalsVisibleTo Include="Launcher.Tests" />
     <PackageReference Include="YamlDotNet" Version="18.1.1" />
   </ItemGroup>

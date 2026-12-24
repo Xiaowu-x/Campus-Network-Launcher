@@ -310,6 +310,91 @@ static class Tests
         catch (IOException) { Check(true, "external edits protected"); }
     }
 
+    static void TestWireless()
+    {
+        const string school = "校园网-5G";
+        var saved = new Radio(Guid.NewGuid(), "", [school], [school], [], false);
+        WifiAction Plan(Radio r, string mode = "keep", bool auto = true) => WifiPolicy.Decide([r], school, mode, auto, out _);
+        Check(Plan(saved) == WifiAction.Connect, "boot: connect visible saved campus profile");
+        Check(Plan(saved with { Nearby = [] }) == WifiAction.Wait && Plan(saved with { Saved = [] }) == WifiAction.Wait,
+            "absent or unknown network: no switch");
+        Check(Plan(saved with { Current = school }) == WifiAction.Ready, "already on target");
+        var hotspot = saved with { Current = "mobile" };
+        Check(Plan(hotspot) == WifiAction.Wait && Plan(hotspot, "ask") == WifiAction.Ask && Plan(hotspot, "switch") == WifiAction.Connect,
+            "hotspot: keep, ask or switch");
+        Check(Plan(saved with { Current = null }, "switch") == WifiAction.Wait && Plan(saved, "switch", false) == WifiAction.Wait,
+            "unknown status or disabled: do not switch");
+        Check(WifiPolicy.Decide([], school, "keep", true, out _) == WifiAction.Wait, "no adapter at boot");
+    }
+
+    static async Task CheckView(Dashboard window, FakePortal server)
+    {
+        var view = window.Controls[0];
+        Button Find(string name) => view.Controls.Cast<Control>().Where(p => p.Visible)
+            .SelectMany(p => p.Controls.OfType<Button>()).Single(b => b.Text == name || b.AccessibleName == name);
+        void Render(string name)
+        {
+            var page = view.Controls.Cast<Control>().Single(c => c.Visible);
+            var clipped = page.Controls.Cast<Control>().Where(c => !page.ClientRectangle.Contains(c.Bounds)).ToList();
+            using var image = new Bitmap(view.Width, view.Height);
+            view.DrawToBitmap(image, view.ClientRectangle);
+            image.Save(Path.Combine(Path.GetTempPath(), $"view-{window.DeviceDpi}-{name}.png"), System.Drawing.Imaging.ImageFormat.Png);
+            foreach (var c in clipped) Console.WriteLine($"{c.GetType().Name} {c.Text}: {c.Bounds} in {page.Bounds}");
+            Check(view.ClientRectangle.Contains(page.Bounds) && clipped.Count == 0, $"{name} layout at {window.DeviceDpi} dpi");
+        }
+        Check(server.Online && Find("断开校园网").Enabled, "online action");
+        Render("home");
+        Find("设置").PerformClick();
+        await Task.Delay(450);
+        Render("settings");
+        var settings = view.Controls.Cast<Control>().Single(p => p.Visible);
+        Check(Find("测试通知").Enabled == false, "quiet preview suppresses notifications");
+        var policy = settings.Controls.OfType<ComboBox>().Single();
+        Check(policy.SelectedIndex == 0 && policy.Items.Count == 3, "non-disruptive Wi-Fi default");
+        var slider = settings.Controls.OfType<TrackBar>().Single();
+        int previous = slider.Value;
+        void SaveSlider() => typeof(TrackBar).GetMethod("OnKeyUp", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(slider, [new KeyEventArgs(Keys.Right)]);
+        slider.Value = slider.Maximum;
+        SaveSlider();
+        Check(new Settings(Path.Combine(Path.GetDirectoryName(Campus.Program.LogFile)!, "demo.yml")).Number("ui", "transparency", 0) == slider.Maximum, "persist transparency");
+        Find("返回主页").PerformClick();
+        Render("clear");
+        Find("设置").PerformClick();
+        slider.Value = previous;
+        SaveSlider();
+        Find("返回主页").PerformClick();
+        Find("断开校园网").PerformClick();
+        await Task.Delay(350);
+        Check(!server.Online && Find("连接校园网").Enabled, "offline action");
+        Render("offline");
+        Find("连接校园网").PerformClick();
+        await Task.Delay(500);
+        Check(server.Online && server.Logins == 1, "primary button login");
+        Find("运行日志").PerformClick();
+        Render("log");
+        Find("返回主页").PerformClick();
+        Check(Find("断开校园网").Enabled, "back to home");
+        window.BeginInvoke(() =>
+        {
+            var setup = window.OwnedForms.Single();
+            using var image = new Bitmap(setup.Width, setup.Height);
+            setup.DrawToBitmap(image, new Rectangle(Point.Empty, setup.Size));
+            image.Save(Path.Combine(Path.GetTempPath(), $"view-{window.DeviceDpi}-setup.png"), System.Drawing.Imaging.ImageFormat.Png);
+            setup.Close();
+        });
+        Find("账号设置").PerformClick();
+        var guard = view.Controls.Cast<Control>().Single(p => p.Visible).Controls.OfType<CheckBox>().Single(c => c.Text == "断线自动重连");
+        var click = typeof(CheckBox).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        click.Invoke(guard, [EventArgs.Empty]);
+        await Task.Delay(1200);
+        Check(guard.Checked, "automatic reconnect enabled");
+        Render("watch");
+        click.Invoke(guard, [EventArgs.Empty]);
+        await Task.Delay(250);
+        Check(!guard.Checked, "automatic reconnect disabled");
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -329,11 +414,27 @@ static class Tests
                 Application.EnableVisualStyles();
                 Campus.Program.Args = ["--no-watch", "--no-tray", "--quiet"];
                 Campus.Program.LogFile = Path.Combine(dir.FullName, "demo.log");
-                server.Online = true;
+                server.Online = !args.Contains("--offline");
+                cfg.Edit(s => s.Put("auto", "user_id", "2026000108"));
                 if (args.Contains("--preview-setup")) cfg.Edit(s => s.Put("auto", "user_id", "00000000000"));
                 else cfg.Edit(s => s.Put("url", "server", "https://campus.test"));
                 using var window = new Dashboard(cfg, portal);
                 window.Text += " [界面预览]";
+                if (args.Contains("--primary-screen") || args.Contains("--second-screen"))
+                {
+                    var screen = args.Contains("--primary-screen") ? Screen.PrimaryScreen : Screen.AllScreens.FirstOrDefault(s => !s.Primary);
+                    if (screen != null)
+                    {
+                        window.StartPosition = FormStartPosition.Manual;
+                        window.Location = screen.WorkingArea.Location + new Size(80, 80);
+                    }
+                }
+                if (args.Contains("--view-test")) window.Shown += async (_, _) =>
+                {
+                    try { await Task.Delay(1300); await CheckView(window, server); }
+                    catch (Exception e) { Console.Error.WriteLine(e); Environment.ExitCode = 1; }
+                    finally { window.Close(); }
+                };
                 using var timer = new System.Windows.Forms.Timer { Interval = 120000 };
                 timer.Tick += (_, _) =>
                 {
@@ -359,6 +460,20 @@ static class Tests
                 Application.Run(window);
                 return;
             }
+            Campus.Program.Args = ["--watch", "--quiet"];
+            Check(!Notifications.Muted, "legacy silent startup keeps notifications");
+            Campus.Program.Args = ["--watch", "--no-toast"];
+            Check(Notifications.Muted, "explicit notification opt-out");
+            Campus.Program.Args = [];
+            using var tray = new NotifyIcon();
+            var alerts = new Notifications(cfg, tray);
+            Check(alerts.Accept("offline", 10) && !alerts.Accept("offline", 15) && alerts.Accept("online", 20) && alerts.Accept("offline", 60010), "deduplicate notifications by event");
+            var toast = Notifications.Build("test", "校园网 <测试> & 提醒");
+            Check(toast.Content.GetXml().Contains("&lt;测试&gt; &amp;") && toast.Tag == "test", "Windows toast XML and identity");
+            cfg.Put("notify", "toast", "false");
+            Check(!alerts.Accept("test", 1), "notification switch");
+            cfg.Put("notify", "toast", "true");
+            TestWireless();
             TestUpdates(dir.FullName).GetAwaiter().GetResult();
             foreach (var failure in new[] { "get", "post", "all" })
             {

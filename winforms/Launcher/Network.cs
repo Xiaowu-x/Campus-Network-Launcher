@@ -3,72 +3,21 @@ using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace Campus;
 
 internal static class WindowsNetwork
 {
-    private static async Task<string> Netsh(CancellationToken ct, params string[] args)
-    {
-        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"))
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.ANSICodePage)
-        };
-        foreach (var arg in args) start.ArgumentList.Add(arg);
-        using var process = Process.Start(start)!;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(10000);
-        try
-        {
-            var output = await process.StandardOutput.ReadToEndAsync(timeout.Token);
-            await process.WaitForExitAsync(timeout.Token);
-            return output;
-        }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited) process.Kill();
-            ct.ThrowIfCancellationRequested();
-            throw new TimeoutException("Wi-Fi 查询超时");
-        }
-    }
     public static async Task<string[]> Profiles(CancellationToken ct) =>
-        Regex.Matches(await Netsh(ct, "wlan", "show", "profiles"), @"(?im)^[ \t]*(?:所有用户配置文件|All User Profile)[ \t]*:[ \t]*(.+)$")
-            .Select(m => m.Groups[1].Value.Trim()).Distinct().ToArray();
+        (await Wireless.Read(ct)).SelectMany(r => r.Saved).Distinct().ToArray();
 
-    private static async Task<string?> Ssid(CancellationToken ct)
+    internal static (int Index, System.Net.IPAddress Address) WifiSource(string target = "")
     {
-        var text = await Netsh(ct, "wlan", "show", "interfaces");
-        var match = Regex.Match(text, @"(?im)^[ \t]*SSID[ \t]*:[ \t]*(.+)$");
-        return match.Success ? match.Groups[1].Value.Trim() :
-            Regex.IsMatch(text, @"(?im)^\s*(状态|State)\s*:\s*(disconnected|已断开|未连接)") ? "" : null;
-    }
-    public static async Task<bool> Ready(Settings cfg, CancellationToken ct, bool connect)
-    {
-        if (cfg.Wifi == "") return true;
-        var current = await Ssid(ct);
-        if (current == cfg.Wifi) return true;
-        if (current != "" || !connect || !cfg.Flag("wifi", "auto_connect", true) || !(await Profiles(ct)).Contains(cfg.Wifi))
-            return false;
-        await Netsh(ct, "wlan", "connect", "name=" + cfg.Wifi);
-        for (int i = 0; i < 8; i++)
-        {
-            await Task.Delay(1000, ct);
-            current = await Ssid(ct);
-            if (current != "") return current == cfg.Wifi;
-        }
-        return false;
-    }
-
-    internal static (int Index, System.Net.IPAddress Address) WifiSource()
-    {
+        Guid? selected = target == "" ? null : Wireless.Connected(target) ?? throw new InvalidOperationException("尚未连接指定 Wi-Fi。");
         var candidates = NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 &&
+                (selected == null || Guid.TryParse(n.Id, out var id) && id == selected) &&
                 n.OperationalStatus == OperationalStatus.Up && n.Supports(NetworkInterfaceComponent.IPv4))
             .Select(n => n.GetIPProperties())
             .Where(p => p.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork))
@@ -76,14 +25,17 @@ internal static class WindowsNetwork
         if (candidates.Length != 1)
             throw new InvalidOperationException("无法唯一确定已连接的无线网卡，请检查校园 Wi-Fi。");
         var properties = candidates[0];
-        var ip = properties.UnicastAddresses.First(a => a.Address.AddressFamily == AddressFamily.InterNetwork);
+        var ip = properties.UnicastAddresses.FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+            ?? throw new InvalidOperationException("正在等待无线网卡获取 IPv4 地址。");
         return (properties.GetIPv4Properties().Index, ip.Address);
     }
 
     private static NetworkInterface Adapter(Settings cfg)
     {
         var name = cfg.Get("ipfix", "interface", "auto");
+        var target = cfg.Wifi == "" ? (int?)null : WifiSource(cfg.Wifi).Index;
         var active = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up
+            && (target == null || n.Supports(NetworkInterfaceComponent.IPv4) && n.GetIPProperties().GetIPv4Properties().Index == target)
             && n.Supports(NetworkInterfaceComponent.IPv4));
         var choices = active.Where(n => name is "" or "auto" ?
             n.GetIPProperties().GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork) :
@@ -158,8 +110,28 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
     private bool attempted;
     public bool? Online { get; private set; }
     public event Action? DnsChanged;
+    public WifiPolicy Wifi { get; } = new();
+    public bool Waiting { get; private set; }
+    public event Action<string, string>? Notice;
+    bool reconnecting;
+    private async Task<bool> Ready(CancellationToken ct, bool connect, Action? onConnecting = null)
+    {
+        Waiting = !await Wifi.Ready(cfg, ct, connect, onConnecting);
+        if (!Waiting && cfg.Wifi != "" && connect)
+        {
+            // 关联成功后仍需等待 DHCP，不能在此期间把取不到地址当成认证失败。
+            for (int i = 0; ; i++)
+            {
+                try { await Task.Run(() => WindowsNetwork.WifiSource(cfg.Wifi), ct); break; }
+                catch (InvalidOperationException) when (i < 7) { await Task.Delay(750, ct); }
+            }
+        }
+        if (Waiting) Online = false;
+        return !Waiting;
+    }
     public async Task<bool> Check(CancellationToken ct)
     {
+        if (!await Ready(ct, false)) return false;
         var status = await portal.Detect(ct);
         Online = status.Online;
         return status.Online;
@@ -174,7 +146,7 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
     {
         if (Program.Has("--wifi-only") || !cfg.Repair || attempted || (cfg.Wifi == "" && cfg.Server is "" or "http://127.0.0.1")
             || Environment.TickCount64 < Math.Max(nextRepair, manualUntil)
-            || !await WindowsNetwork.Ready(cfg, ct, false)) return false;
+            || !await Ready(ct, false)) return false;
         attempted = true;
         nextRepair = Environment.TickCount64 + 600000;
         log("尝试恢复自动 IP 和 DNS");
@@ -194,7 +166,7 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
     {
         bool repaired = attempted;
         attempted = false;
-        if (Program.Has("--wifi-only") || !cfg.Repair || Environment.TickCount64 < manualUntil || !await WindowsNetwork.Ready(cfg, ct, false)) return;
+        if (Program.Has("--wifi-only") || !cfg.Repair || Environment.TickCount64 < manualUntil || !await Ready(ct, false)) return;
         if (cfg.Wifi == "" && !repaired && !await portal.Reachable(ct)) return;
         try
         {
@@ -205,7 +177,7 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
     }
     public async Task Refresh(CancellationToken ct, bool saved = false)
     {
-        if (!await WindowsNetwork.Ready(cfg, ct, true)) throw new InvalidOperationException("不在目标 Wi-Fi");
+        if (!await Ready(ct, true)) throw new InvalidOperationException(Wifi.Reason);
         Page page;
         try { page = await portal.Discover(ct, saved); }
         catch (Exception e) when (e is HttpRequestException { StatusCode: null } or TimeoutException or InvalidOperationException)
@@ -224,7 +196,7 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
     public async Task Login(CancellationToken ct)
     {
         if (cfg.NeedsSetup) throw new InvalidOperationException("请先设置账号");
-        if (!await WindowsNetwork.Ready(cfg, ct, true)) throw new InvalidOperationException("等待目标 Wi-Fi：" + cfg.Wifi);
+        if (!await Ready(ct, true)) throw new InvalidOperationException(Wifi.Reason);
         var status = await portal.Detect(ct);
         Online = status.Online;
         if (status.Online) { log("已联网，保留当前连接"); return; }
@@ -250,7 +222,7 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
                 await Restore(ct);
                 return;
             }
-            if (!await WindowsNetwork.Ready(cfg, ct, false)) throw new InvalidOperationException("已离开目标 Wi-Fi");
+            if (!await Ready(ct, false)) throw new InvalidOperationException("已离开目标 Wi-Fi");
             log(await portal.Authenticate(false, ct, retry.Location));
         }
         // 接口成功不等于网关已放行，等待一次短暂的状态同步。
@@ -260,17 +232,41 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
             if (!await Check(ct)) throw new IOException("认证后仍无法联网，请确认服务商和校园网状态。");
         }
         log("登录后联网复核通过。");
+        Notice?.Invoke("online", reconnecting ? "校园网已自动重连。" : "校园网登录成功，已确认可以联网。");
+        reconnecting = false;
         await Restore(ct);
     }
     public async Task Logout(CancellationToken ct)
     {
+        if (!await Ready(ct, false)) throw new InvalidOperationException(Wifi.Reason);
         log(await portal.Authenticate(true, ct));
+        reconnecting = false;
         Online = false;
     }
     public async Task Watch(CancellationToken ct, int iterations = 0)
     {
+        using var wake = new SemaphoreSlim(0, 1);
+        void Wake(object? sender, EventArgs args)
+        {
+            try { wake.Release(); } catch (SemaphoreFullException) { } catch (ObjectDisposedException) { }
+        }
+        void Resume(object sender, PowerModeChangedEventArgs args)
+        {
+            if (args.Mode == PowerModes.Resume) Wake(sender, args);
+        }
+        NetworkChange.NetworkAddressChanged += Wake;
+        SystemEvents.PowerModeChanged += Resume;
+        try { await MonitorLoop(ct, iterations, wake); }
+        finally
+        {
+            NetworkChange.NetworkAddressChanged -= Wake;
+            SystemEvents.PowerModeChanged -= Resume;
+        }
+    }
+    private async Task MonitorLoop(CancellationToken ct, int iterations, SemaphoreSlim wake)
+    {
         int failures = 0;
-        long next = 0;
+        string waitingMessage = "";
         int interval = cfg.Number("daemon", "check_interval", 30);
         int keep = cfg.Number("daemon", "keepalive_interval", 0, 0);
         for (int i = 0; iterations <= 0 || i < iterations; i++)
@@ -280,21 +276,36 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
             try
             {
                 var previous = Online;
+                // 必须先判断目标 Wi-Fi，不能让 USB 或热点的在线结果跳过自动连接。
+                // 若在本轮内连回且网关仍保留认证，后面的探测只会看到在线。
+                if (!await Ready(ct, true, previous == true ? Lost : null))
+                {
+                    if (previous == true) Lost();
+                    if (waitingMessage != Wifi.Reason) log(waitingMessage = Wifi.Reason);
+                    failures = 0;
+                    if (iterations > 0 && i + 1 >= iterations) return;
+                    await WaitForNetwork(wake, Math.Clamp(interval, 10, 30), ct);
+                    continue;
+                }
+                waitingMessage = "";
                 var status = await portal.Detect(ct);
                 Online = status.Online;
                 if (status.Online)
                 {
-                    if (previous != true) log("检测到网络已连接，本轮未提交登录。");
+                    if (previous != true && !reconnecting) log("检测到网络已连接，本轮未提交登录。");
+                    if (reconnecting)
+                    {
+                        log("网络连接已恢复，本轮未提交登录。");
+                        Notice?.Invoke("online", "网络连接已恢复。");
+                    }
+                    reconnecting = false;
                     if (previous != true || attempted) await Restore(ct);
                 }
                 else
                 {
                     if (cfg.NeedsSetup) throw new InvalidOperationException("请先设置账号");
-                    // 连入目标 Wi-Fi 后须重新检测，不能沿用切换前的跳转。
-                    if (cfg.Wifi != "" && !await WindowsNetwork.Ready(cfg, ct, false))
-                        await Login(ct);
-                    else
-                        await LoginOffline(ct, status.Location);
+                    if (previous == true) Lost();
+                    await LoginOffline(ct, status.Location);
                 }
                 failures = 0;
             }
@@ -305,16 +316,27 @@ internal sealed class MonitorService(Settings cfg, Portal portal, Action<string>
                     cfg.Number("daemon", "retry_interval", 5) * Math.Pow(2, Math.Min(16, failures - 1)));
                 int threshold = cfg.Number("daemon", "cooldown_after_failures", 0, 0);
                 if (threshold > 0 && failures % threshold == 0) delay = Math.Max(delay, cfg.Number("daemon", "cooldown", 180));
-                log($"{Messages.Describe(e).TrimEnd('。')}，{delay} 秒后重试");
+                var message = Messages.Describe(e);
+                log($"{message.TrimEnd('。')}，{delay} 秒后重试");
+                if (failures == 1) Notice?.Invoke("failure", message);
             }
             if (iterations > 0 && i + 1 >= iterations) return;
-            next = Environment.TickCount64 + delay * 1000L;
-            while (Environment.TickCount64 < next)
-            {
-                long remain = next - Environment.TickCount64;
-                await Task.Delay((int)Math.Max(1, keep > 0 && Online == true ? Math.Min(remain, keep * 1000L) : remain), ct);
-                if (next - Environment.TickCount64 > 100 && !await Check(ct)) break;
-            }
+            if (keep > 0 && Online == true) delay = Math.Min(delay, keep);
+            await WaitForNetwork(wake, delay, ct);
         }
+    }
+    void Lost()
+    {
+        if (reconnecting) return;
+        Online = false;
+        reconnecting = true;
+        Notice?.Invoke("offline", "校园网连接已中断，正在等待恢复。");
+    }
+    static async Task WaitForNetwork(SemaphoreSlim wake, int seconds, CancellationToken ct)
+    {
+        if (!await wake.WaitAsync(TimeSpan.FromSeconds(seconds), ct)) return;
+        // 合并 DHCP、IPv4/IPv6 等一次切换产生的连续事件。
+        await Task.Delay(1500, ct);
+        wake.Wait(0);
     }
 }

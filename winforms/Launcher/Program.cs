@@ -19,7 +19,7 @@ internal static class Startup
     public static void Set(Settings s, bool enabled)
     {
         var exe = Environment.ProcessPath!;
-        var args = s.Get("autostart", "args", "--watch --quiet");
+        var args = s.Get("autostart", "args", "--watch");
         if (!args.Contains("--config")) args += " --config \"" + s.FileName + "\"";
         if (UseRegistry(s))
         {
@@ -105,7 +105,7 @@ internal static class Program
                 ?? Path.Combine(AppContext.BaseDirectory, "config.yml"));
             var file = Option("--log-file") ?? cfg.Get("daemon", "log_file");
             LogFile = Path.GetFullPath(file == "" ? Path.Combine(AppContext.BaseDirectory, "logs", "campus-network-launcher.log") : file);
-            if (Has("--wifi-only")) Log($"双网测试：仅使用无线网卡 {WindowsNetwork.WifiSource().Index}，暂停自动修改 IP 和 DNS。");
+            if (Has("--wifi-only")) Log("双网测试：仅使用无线网卡，暂停自动修改 IP 和 DNS。");
             if (Has("--install-autostart") || Has("--remove-autostart"))
             {
                 Startup.Set(cfg, Has("--install-autostart")); return 0;
