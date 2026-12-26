@@ -174,6 +174,143 @@ static class Tests
         catch (InvalidDataException) { Check(true, name); return; }
         throw new Exception("accepted " + name);
     }
+    sealed class UpdateServer(byte[] data, string mode) : HttpMessageHandler
+    {
+        public readonly System.Collections.Concurrent.ConcurrentBag<int> Starts = [];
+        public int Active, Peak;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var range = request.Headers.Range?.Ranges.Single();
+            var start = (int)(range?.From ?? 0);
+            Starts.Add(start);
+            if (mode == "full" || range == null) return new(HttpStatusCode.OK) { Content = new ByteArrayContent(data) };
+            if (mode == "no-range") return new(HttpStatusCode.RequestedRangeNotSatisfiable);
+            int end = (int)range.To!.Value;
+            int current = Interlocked.Increment(ref Active);
+            lock (Starts) Peak = Math.Max(Peak, current);
+            try { await Task.Delay(start == 1 ? 60 : 15, ct); }
+            finally { Interlocked.Decrement(ref Active); }
+            int length = end - start + 1;
+            if (mode == "resume" && start == 1) length = 127;
+            var content = new StreamContent(new MemoryStream(data, start, length, false));
+            content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, end, data.Length + (mode == "bad" && start != 0 ? 1 : 0));
+            if (length != end - start + 1) content.Headers.ContentLength = end - start + 1;
+            return new(HttpStatusCode.PartialContent) { Content = content };
+        }
+    }
+
+    static async Task TestSegments(string dir, Release release)
+    {
+        using var stream = new MemoryStream();
+        byte[] binary = new byte[5 * 1024 * 1024 + 37];
+        new Random(42).NextBytes(binary);
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, true))
+        using (var file = zip.CreateEntry("Campus Network Launcher/" + Updates.Exe, CompressionLevel.NoCompression).Open()) file.Write(binary);
+        var data = stream.ToArray();
+        var item = release with { Size = data.Length, Digest = Convert.ToHexString(SHA256.HashData(data)) };
+        foreach (var mode in new[] { "resume", "bad", "cancel", "no-range", "full" })
+        {
+            var server = new UpdateServer(data, mode);
+            using var http = new HttpClient(server);
+            using var stop = new CancellationTokenSource();
+            var output = Path.Combine(dir, mode + ".exe");
+            long bytes = 0;
+            Task Fetch() => Updates.Download(http, item.Full, output, n =>
+            {
+                if (Interlocked.Add(ref bytes, n) > 1000 && mode == "cancel") stop.Cancel();
+            }, stop.Token);
+            if (mode == "bad") await Reject(Fetch, "reject inconsistent Content-Range");
+            else if (mode == "cancel")
+            {
+                try { await Fetch(); throw new Exception("cancel ignored"); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            }
+            else
+            {
+                await Fetch();
+                Check(bytes == item.Size && File.ReadAllBytes(output).SequenceEqual(binary), "download and verify: " + mode);
+                if (mode == "resume") Check(server.Peak is >= 2 and <= 4 && server.Starts.Contains(128) && server.Starts.Count(i => i == 1) == 1, "parallel bounded, retry missing suffix only");
+                else Check(server.Starts.Count == (mode == "full" ? 1 : 2), "single stream fallback: " + mode);
+            }
+            Check(!File.Exists(output + ".zip") && (mode is not ("bad" or "cancel") || !File.Exists(output)), "cleanup: " + mode);
+        }
+    }
+
+    sealed class MirrorServer(byte[] data, string mode) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            bool mirror = req.RequestUri!.Host == "cdn.example.test";
+            if (!mirror && req.RequestUri.Host != "github.com") throw new Exception("Unexpected host");
+            var probe = req.Headers.Range?.Ranges.Single().To > 0;
+            if (probe && mirror == (mode == "official-first")) await Task.Delay(300, ct);
+            if (!probe && mode == "official-first" && !mirror) return new(HttpStatusCode.NotFound);
+            if (mode == "missing" && mirror) return new(HttpStatusCode.NotFound);
+            byte[] body = data.ToArray();
+            if (mirror && mode == "corrupt") body[^1] ^= 1;
+            return new(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+        }
+    }
+
+    static async Task TestMirrors(string dir, byte[] data, Release item)
+    {
+        foreach (string mode in new[] { "fast", "missing", "corrupt", "official-first" })
+        {
+            using var http = new HttpClient(new MirrorServer(data, mode));
+            var states = new List<DownloadState>();
+            var output = Path.Combine(dir, "mirror-" + mode);
+            await Updates.FetchAsset(http, item.Full, item.Mirror, "", output, states.Add, default);
+            string expected = mode is "fast" or "official-first" ? "国内备用源" : "GitHub 官方发布页";
+            Check(states.Last().Source == expected && states.Last().Received == data.Length &&
+                states.Count == (mode is "corrupt" or "official-first" ? 3 : 2) && File.ReadAllText(output) == "new", "mirror: " + mode);
+        }
+        using var cancelled = new CancellationTokenSource();
+        using var client = new HttpClient(new MirrorServer(data, "fast"));
+        int attempts = 0;
+        try
+        {
+            await Updates.FetchAsset(client, item.Full, item.Mirror, "", Path.Combine(dir,"cancel-mirror"), _ =>
+            {
+                if (++attempts == 2) cancelled.Cancel();
+            }, cancelled.Token);
+            throw new Exception("mirror cancellation ignored");
+        }
+        catch (OperationCanceledException) { Check(attempts == 2, "cancel does not switch sources"); }
+    }
+
+    static async Task TestDelta(string dir, Release release)
+    {
+        byte[] basis = "abcdef"u8.ToArray(), expected = "abc123def"u8.ToArray();
+        string original = Path.Combine(dir, "basis"), output = Path.Combine(dir, "merged");
+        File.WriteAllBytes(original, basis);
+        byte[] Build(int offset, byte[] hash)
+        {
+            using var patch = new MemoryStream();
+            using (var deflate = new GZipStream(patch, CompressionMode.Compress, true))
+            using (var writer = new BinaryWriter(deflate))
+            {
+                writer.Write("CNL1"u8); writer.Write(SHA256.HashData(basis)); writer.Write(hash); writer.Write(expected.Length);
+                writer.Write(offset); writer.Write(3);
+                writer.Write(-1); writer.Write(3); writer.Write("123"u8);
+                writer.Write(3); writer.Write(3);
+            }
+            return patch.ToArray();
+        }
+        async Task Restore(byte[] bytes, string path)
+        {
+            using var http = new HttpClient(new UpdateServer(bytes, "full"));
+            var asset = new UpdateAsset(release.Url, Convert.ToHexString(SHA256.HashData(bytes)), bytes.Length, true);
+            await Updates.Download(http, asset, path, _ => { }, default, original);
+        }
+        var good = Build(0, SHA256.HashData(expected));
+        await Restore(good, output);
+        Check(File.ReadAllBytes(output).SequenceEqual(expected) && File.ReadAllBytes(original).SequenceEqual(basis), "delta copy + literal, base untouched");
+        await Reject(() => Restore(Build(5, SHA256.HashData(expected)), output + "-range"), "reject delta out of bounds");
+        await Reject(() => Restore(Build(0, new byte[32]), output + "-hash"), "reject wrong reconstructed hash");
+        File.WriteAllText(original, "changed");
+        await Reject(() => Restore(good, output + "-base"), "reject modified base");
+    }
+
     static async Task TestUpdates(string dir)
     {
         using var stream = new MemoryStream();
@@ -200,7 +337,22 @@ static class Tests
                 browser_download_url=$"https://github.com/{Updates.Repository}/releases/download/v2.0.10/{name}"}}
         });
         var release = Updates.Parse(json, new Version(2, 0, 9))!;
-        Check(release.Notes == "notes" && release.Version.Build == 10, "numeric version and correct asset");
+        Check(release.Notes == "notes" && release.Version.Build == 10 && release.Mirror == null, "numeric version and correct asset");
+        Release WithMirror(string link) => Updates.Parse(json.Replace("notes", $"[国内备用下载]({link})"), new Version(2, 0, 9))!;
+        string mirror = $"https://cdn.example.test/v2.0.10/{name}";
+        var mirrored = WithMirror(mirror);
+        Check(mirrored.Mirror?.AbsoluteUri == mirror, "release-provided mirror");
+        foreach (string bad in new[] { mirror.Replace("https:", "http:"), mirror + "?secret=123", mirror + "x", mirror.Replace("cdn.example.test", "127.0.0.1"), mirror.Replace("cdn.", "u@cdn.") })
+            Check(WithMirror(bad).Mirror == null, "ignore invalid mirror");
+        await TestMirrors(dir, stream.ToArray(), mirrored);
+        Release WithPatch(long size, string digest)
+        {
+            string filename = "Campus.Network.Launcher.v2.0.10.from-v2.0.9.windows-x64.delta";
+            var asset = JsonSerializer.Serialize(new { name = filename, size, digest, browser_download_url = $"https://github.com/{Updates.Repository}/releases/download/v2.0.10/{filename}" });
+            return Updates.Parse(json.Replace("{\"name\":\"source.zip\"}", asset), new Version(2, 0, 9))!;
+        }
+        Check(WithPatch(1, "sha256:" + hash).Delta?.IsDelta == true && WithPatch(1, "").Delta == null &&
+            WithPatch(stream.Length, "sha256:" + hash).Delta == null, "only use smaller, verified version-specific patch");
         Check(Updates.Parse(json, release.Version) == null && Updates.Parse(json, new Version(3, 0, 0)) == null, "no downgrade");
         foreach (var bad in new[] { json.Replace("github.com", "example.org"), json.Replace(hash, ""), json.Replace("false", "true"), json.Replace("windows-x64", "source") })
             await Reject(() => Task.FromResult(Updates.Parse(bad, new Version(2, 0, 4))), "reject invalid metadata");
@@ -210,10 +362,12 @@ static class Tests
         var cfg = Path.Combine(dir, "config.yml");
         File.WriteAllText(cfg, "preserved");
         File.WriteAllText(target, "old");
-        Task Extract(Release item)
+        await TestSegments(dir, release);
+        await TestDelta(dir, release);
+        async Task Extract(Release item)
         {
-            stream.Position = 0;
-            return Updates.Extract(stream, item, incoming, new Progress<int>(), CancellationToken.None);
+            using var http = new HttpClient(new UpdateServer(stream.ToArray(), "full"));
+            await Updates.Download(http, item.Full, incoming, _ => { }, CancellationToken.None);
         }
         await Reject(() => Extract(release with { Digest = new string('0', 64) }), "reject corrupt download");
         await Reject(() => Extract(release with { Size = 1 }), "reject wrong size");
@@ -351,19 +505,89 @@ static class Tests
         Check(Find("测试通知").Enabled == false, "quiet preview suppresses notifications");
         var policy = settings.Controls.OfType<ComboBox>().Single();
         Check(policy.SelectedIndex == 0 && policy.Items.Count == 3, "non-disruptive Wi-Fi default");
-        var slider = settings.Controls.OfType<TrackBar>().Single();
+        Find("壁纸与透明度").PerformClick();
+        var appearance = view.Controls.Cast<Control>().Single(p => p.Visible);
+        var slider = appearance.Controls.OfType<TrackBar>().Single();
+        Render("appearance");
         int previous = slider.Value;
         void SaveSlider() => typeof(TrackBar).GetMethod("OnKeyUp", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
             .Invoke(slider, [new KeyEventArgs(Keys.Right)]);
-        slider.Value = slider.Maximum;
+        int fullRefreshes = 0, disabled = 0;
+        void OnInvalidated(object? s, InvalidateEventArgs a) { if (a.InvalidRect.Contains(view.ClientRectangle)) fullRefreshes++; }
+        void OnEnabled(object? s, EventArgs a) { if (!view.Enabled) disabled++; }
+        view.Invalidated += OnInvalidated;
+        view.EnabledChanged += OnEnabled;
+        for (int i = slider.Minimum; i <= slider.Maximum; i++) { slider.Value = i; view.Update(); }
         SaveSlider();
+        view.Invalidated -= OnInvalidated;
+        view.EnabledChanged -= OnEnabled;
+        Console.WriteLine($"Transparency sweep: full surface invalidations={fullRefreshes}, view disabled={disabled}");
+        Check(fullRefreshes == 0 && disabled == 0, "slider does not invalidate entire window or suspend controls");
         Check(new Settings(Path.Combine(Path.GetDirectoryName(Campus.Program.LogFile)!, "demo.yml")).Number("ui", "transparency", 0) == slider.Maximum, "persist transparency");
-        Find("返回主页").PerformClick();
+        Find("完成").PerformClick();
         Render("clear");
         Find("设置").PerformClick();
+        Find("壁纸与透明度").PerformClick();
         slider.Value = previous;
         SaveSlider();
+        var dir = Path.GetDirectoryName(Campus.Program.LogFile)!;
+        var path = Path.Combine(dir, "demo.yml");
+        var custom = path + ".wallpaper.png";
+        Check(!Find("恢复默认").Enabled && !File.Exists(custom), "built-in wallpaper by default");
+        using (var photo = new Bitmap(1080, 840))
+        {
+            using (var g = Graphics.FromImage(photo))
+            {
+                using var sky = new System.Drawing.Drawing2D.LinearGradientBrush(new Point(0,0), new Point(0,840), Color.FromArgb(98,151,182), Color.FromArgb(255,221,171));
+                g.FillRectangle(sky,0,0,1080,840);
+                g.FillEllipse(Brushes.LightYellow, 613, 126, 97, 97);
+                for (int j=0;j<5;j++)
+                {
+                    using var brush = new SolidBrush(Color.FromArgb(121-j*23, 164-j*21, 173-j*18));
+                    var ridge = Enumerable.Range(0,109).Select(x=>new Point(10*x, 355+j*86+(int)(65*Math.Cos(x*.12+j*1.7)+26*Math.Sin(x*.22-j)+12*Math.Cos(.65*x+j)))).ToList();
+                    ridge.AddRange([new Point(1080,840),new Point(0,840)]);
+                    g.FillPolygon(brush, ridge.ToArray());
+                }
+            }
+            foreach (var format in new[] { System.Drawing.Imaging.ImageFormat.Jpeg, System.Drawing.Imaging.ImageFormat.Bmp, System.Drawing.Imaging.ImageFormat.Png })
+            {
+                var picture = Path.Combine(dir, "测试风景." + format);
+                photo.Save(picture, format);
+                window.SetWallpaper(picture);
+                File.Delete(picture);
+                Check(File.Exists(custom) && Find("恢复默认").Enabled, "import and release source: " + format);
+            }
+        }
+        var good = File.ReadAllBytes(custom);
+        var invalid = Path.Combine(dir, "bad.png");
+        File.WriteAllText(invalid, "not an image");
+        try { window.SetWallpaper(invalid); throw new Exception("corrupt file accepted"); }
+        catch (Exception e) when (e is ArgumentException or OutOfMemoryException or InvalidDataException) { }
+        Check(File.ReadAllBytes(custom).SequenceEqual(good), "bad file leaves current wallpaper intact");
+        Render("custom-settings");
+        Find("完成").PerformClick();
+        Render("custom");
+        using (var freshPortal = new Portal(new Settings(path), server))
+        using (var reopened = new Dashboard(new Settings(path), freshPortal))
+        {
+            reopened.StartPosition = FormStartPosition.Manual;
+            reopened.Location = window.Location;
+            reopened.Show();
+            await Task.Delay(400);
+            var fresh = reopened.Controls[0];
+            using var image = new Bitmap(fresh.Width, fresh.Height);
+            fresh.DrawToBitmap(image, fresh.ClientRectangle);
+            using var before = new Bitmap(Path.Combine(Path.GetTempPath(), $"view-{window.DeviceDpi}-custom.png"));
+            Check(image.Size == before.Size && image.GetPixel(image.Width/2,image.Height/3) == before.GetPixel(before.Width/2,before.Height/3), "reopen after deleting original");
+            reopened.Close();
+        }
+        Find("设置").PerformClick();
+        Find("壁纸与透明度").PerformClick();
+        Find("恢复默认").PerformClick();
+        Check(!File.Exists(custom) && !Find("恢复默认").Enabled && slider.Value == previous, "restore default without changing transparency");
+        Find("返回设置").PerformClick();
         Find("返回主页").PerformClick();
+        Render("restored");
         Find("断开校园网").PerformClick();
         await Task.Delay(350);
         Check(!server.Online && Find("连接校园网").Enabled, "offline action");
@@ -389,10 +613,73 @@ static class Tests
         click.Invoke(guard, [EventArgs.Empty]);
         await Task.Delay(1200);
         Check(guard.Checked, "automatic reconnect enabled");
+        var boot = guard.Parent!.Controls.OfType<CheckBox>().Single(c => c.Text == "开机自启");
+        bool original = boot.Checked;
+        boot.Checked = true; // 只设演示控件的状态，不触发自启注册。
+        for (int i = 0; i < 4; i++)
+        {
+            Find("设置").PerformClick();
+            Find("返回主页").PerformClick();
+            boot.Checked = false;
+            boot.Refresh();
+            boot.Checked = true;
+            guard.Refresh();
+        }
         Render("watch");
+        foreach (var box in new[] { guard, boot })
+        {
+            // 复用带有上一个控件文字的缓冲区，按 WinForms 的 Opaque 标志重绘。
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var opaque = (bool)typeof(Control).GetMethod("GetStyle", flags)!.Invoke(box, [ControlStyles.Opaque])!;
+            using var image = new Bitmap(box.Width, box.Height);
+            void Paint(bool dirty)
+            {
+                using var g = Graphics.FromImage(image);
+                g.Clear(Color.White);
+                if (dirty) TextRenderer.DrawText(g, "服务商", box.Font, new Point(17, 4), Color.Navy);
+                using var args = new PaintEventArgs(g, box.ClientRectangle);
+                if (!opaque) box.GetType().GetMethod("OnPaintBackground", flags)!.Invoke(box, [args]);
+                box.GetType().GetMethod("OnPaint", flags)!.Invoke(box, [args]);
+            }
+            Paint(false);
+            using var clean = new Bitmap(image);
+            Paint(true);
+            int diff = 0;
+            for (int y = 0; y < image.Height; y++)
+                for (int x = 0; x < image.Width; x++)
+                    if (clean.GetPixel(x, y) != image.GetPixel(x, y)) diff++;
+            Console.WriteLine($"{box.Text} Opaque={opaque}, residual pixels={diff}");
+            Check(diff == 0, "clear stale text: " + box.Text);
+        }
+        boot.Checked = original;
         click.Invoke(guard, [EventArgs.Empty]);
         await Task.Delay(250);
         Check(!guard.Checked, "automatic reconnect disabled");
+        var example = new Release(new Version(2, 0, 5), "", new Uri("https://example.invalid/"), "", 52896827);
+        var state = new DownloadState(example.Full, "GitHub 官方发布页");
+        state.Add((int)((example.Size * 9 + 99) / 100));
+        window.ShowDownload(example, state, 18 * 1024);
+        await Task.Delay(650);
+        Check(Find("取消下载").Enabled && view.Controls.Cast<Control>().Single(c => c.Visible).Controls.OfType<ProgressBar>().Single().Value == 90, "download 9% and cancel available");
+        Render("download");
+        var delta = new UpdateAsset(new Uri("https://example.invalid/test.delta"), "", 6696408, true);
+        var demo = example with { Version = new Version(2, 0, 6), Delta = delta, Mirror = new Uri("https://cdn.example.test/demo.zip"), Notes = "演示更新（非真实发布）\r\n\r\n• 修复勾选框重影\r\n• 支持增量更新和备用源" };
+        window.BeginInvoke(() =>
+        {
+            var prompt = window.OwnedForms.Single();
+            using var preview = new Bitmap(prompt.Width, prompt.Height);
+            prompt.DrawToBitmap(preview, new Rectangle(Point.Empty, prompt.Size));
+            preview.Save(Path.Combine(Path.GetTempPath(), $"view-{window.DeviceDpi}-offer.png"), System.Drawing.Imaging.ImageFormat.Png);
+            prompt.Close();
+        });
+        Check(!window.ConfirmUpdate(demo, true), "dismiss update without download");
+        var progress = new DownloadState(delta, "国内备用源");
+        progress.Add(2511153);
+        window.ShowDownload(demo, progress, 1280 * 1024);
+        await Task.Delay(600);
+        Render("delta");
+        Find("取消下载").PerformClick();
+        Check(!Find("取消下载").Enabled, "prevent duplicate cancellation");
     }
 
     [STAThread]

@@ -59,10 +59,10 @@ internal sealed partial class Dashboard
     void Heading(Panel page, string title)
     {
         page.MouseDown += DragWindow;
-        if (page != home)
+        if (page != home && page != download)
         {
-            var back = Place(page, new ActionTile("", "\uE72B") { Kind = TileKind.Caption, AccessibleName = "返回主页" }, 6, 3, 32, 32);
-            back.Click += (_, _) => Navigate(home);
+            var back = Place(page, new ActionTile("", "\uE72B") { Kind = TileKind.Caption, AccessibleName = page == appearance ? "返回设置" : "返回主页" }, 6, 3, 32, 32);
+            back.Click += (_, _) => Navigate(page == appearance ? preferences : home);
         }
         else Place(page, new Signal { Wifi = true, ForeColor = Color.White }, 13, 10, 18, 18).MouseDown += DragWindow;
         var caption = Place(page, LabelOf(title), 37, 1, 194, 35);
@@ -83,7 +83,7 @@ internal sealed partial class Dashboard
         BackColor = Color.FromArgb(20, 69, 128);
         ForeColor = Ink;
         Controls.Add(surface);
-        surface.Controls.AddRange([home, preferences, journal]);
+        surface.Controls.AddRange([home, preferences, journal, download, appearance]);
         home.Visible = true;
         serviceNames = cfg.Services;
         Heading(home, "校园网助手");
@@ -112,6 +112,8 @@ internal sealed partial class Dashboard
         Place(home, logButton, 165, 369, 142, 38).Click += (_, _) => Navigate(journal);
         home.Font = new Font(Font, FontStyle.Bold);
         BuildSettings();
+        BuildAppearance();
+        BuildDownload();
         Heading(journal, "运行日志");
         Place(journal, history, 23, 58, 274, 283);
         history.ForeColor = Ink;
@@ -135,26 +137,8 @@ internal sealed partial class Dashboard
             cfg.Edit(s => s.Put("wifi", "switch_policy", choice));
             return Task.CompletedTask;
         });
-        var percent = Place(preferences, LabelOf("", 9), 21, 88, 103, 28);
         tips.SetToolTip(policy, "指定校园网可用时，选择是否离开当前 Wi-Fi。默认不切换。");
-        transparency.Value = Math.Clamp(cfg.Number("ui", "transparency", 28), 5, 45);
-        Place(preferences, transparency, 123, 90, 175, 26);
-        void Preview()
-        {
-            percent.Text = $"透明度  {transparency.Value}%";
-            surface.Alpha = (100 - transparency.Value) * 255 / 100;
-            surface.Invalidate(true);
-        }
-        Preview();
-        transparency.ValueChanged += (_, _) => Preview();
-        void SaveTransparency()
-        {
-            int value = transparency.Value;
-            if (value == cfg.Number("ui", "transparency", 28)) return;
-            Run(_ => { cfg.Edit(s => s.Put("ui", "transparency", value.ToString())); return Task.CompletedTask; });
-        }
-        transparency.MouseUp += (_, _) => SaveTransparency();
-        transparency.KeyUp += (_, _) => SaveTransparency();
+        Place(preferences, new ActionTile("壁纸与透明度", "\uE91B"), 20, 86, 278, 31).Click += (_, _) => Navigate(appearance);
         Place(preferences, notifications, 23, 125, 132, 28);
         Place(preferences, testNotice, 163, 123, 135, 31);
         Place(preferences, suppress, 23, 162, 132, 27);
@@ -183,7 +167,9 @@ internal sealed partial class Dashboard
     }
     void Navigate(Panel page)
     {
+        if (appearance.Visible && page != appearance) SaveTransparency();
         surface.Secondary = page != home;
+        surface.Previewing = page == appearance;
         foreach (Control item in surface.Controls) item.Visible = item == page;
         surface.Invalidate(true);
         if (page == preferences)
@@ -199,7 +185,7 @@ internal sealed partial class Dashboard
     {
         if (keyData == Keys.Escape && !home.Visible && !policy.DroppedDown && !busy && !installing)
         {
-            Navigate(home);
+            Navigate(appearance.Visible ? preferences : home);
             return true;
         }
         return base.ProcessCmdKey(ref msg, keyData);
@@ -293,21 +279,22 @@ internal sealed partial class Dashboard
     {
         Bitmap? cache;
         internal int Alpha = 184;
-        internal bool Secondary;
+        internal bool Secondary, Previewing;
+        internal string? CustomPath;
         public Wallpaper() => DoubleBuffered = true;
+        internal void Reload()
+        {
+            cache?.Dispose();
+            cache = null;
+            Invalidate(true);
+        }
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             if (Width <= 0 || Height <= 0) return;
             if (cache?.Size != ClientSize)
             {
                 cache?.Dispose();
-                using var source = typeof(Dashboard).Assembly.GetManifestResourceStream("Campus.Portrait.jpg")!;
-                using var image = Image.FromStream(source);
-                cache = new Bitmap(Width, Height);
-                using var canvas = Graphics.FromImage(cache);
-                canvas.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                int width = Math.Max(Width, image.Width * Height / image.Height);
-                canvas.DrawImage(image, Width - width, 0, width, Height);
+                cache = RenderWallpaper(CustomPath, ClientSize);
             }
             var g = e.Graphics;
             g.DrawImageUnscaled(cache, 0, 0);
@@ -323,7 +310,8 @@ internal sealed partial class Dashboard
                 g.FillPath(ice, path);
                 g.DrawPath(edge, path);
             }
-            if (Secondary) Card(10, 43, 300, 371, 140 + Alpha * 105 / 255);
+            if (Previewing) Card(13, 273, 294, 139, 234);
+            else if (Secondary) Card(10, 43, 300, 371, 140 + Alpha * 105 / 255);
             else
             {
                 Card(14, 232, 292, 92, Alpha);
@@ -429,6 +417,8 @@ internal sealed partial class Dashboard
             Cursor = Cursors.Hand;
             BackColor = Color.Transparent;
             FlatStyle = FlatStyle.Flat;
+            // Flat 样式会打开 Opaque；自绘只画勾和文字，必须先重绘下方的壁纸和面板。
+            SetStyle(ControlStyles.Opaque, false);
             DoubleBuffered = true;
         }
         protected override void OnPaint(PaintEventArgs e)
